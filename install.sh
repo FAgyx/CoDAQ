@@ -73,7 +73,10 @@ check_dnf_packages() {
   echo "Checking required Linux packages:"
   local package
   for package in "${REQUIRED_DNF_PACKAGES[@]}"; do
-    if rpm -q --quiet "$package"; then
+    # Some RHEL package requirements are virtual provides. For example,
+    # libusbx-devel provides libusb1-devel on RHEL 9, but its installed RPM
+    # name remains libusbx-devel.
+    if rpm -q --quiet --whatprovides "$package"; then
       printf '  %-24s OK\n' "$package"
     else
       printf '  %-24s MISSING\n' "$package"

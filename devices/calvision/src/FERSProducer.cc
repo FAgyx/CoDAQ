@@ -13,6 +13,7 @@
 #include "FERS_paramparser.h"
 #include "FERS_config.h"
 #include "FERSlib.h"
+#include "FERS_LL.h"
 //#include "FERSutils.h"
 
 #undef max
@@ -57,6 +58,9 @@ int shmid;
 
 namespace {
 constexpr int kDebugUnknownQualifier = std::numeric_limits<int>::lowest();
+constexpr int kTriggerGateNoRequest = 0;
+constexpr int kTriggerGateDisableRequest = 1;
+constexpr int kTriggerGateEnableRequest = 2;
 
 struct ScopedAtomicFlag {
 	explicit ScopedAtomicFlag(std::atomic<bool> &flag) : m_flag(flag) {
@@ -145,6 +149,13 @@ std::string FersErrorString(const std::string &operation, int ret) {
 		+ ", FERSlib detail: " + FersLastErrorString();
 }
 
+int FersRunningCount() {
+	lock(FERS_RoMutex);
+	const int count = FERS_RunningCnt;
+	unlock(FERS_RoMutex);
+	return count;
+}
+
 std::string BoundedCString(const char *value, size_t max_size) {
 	size_t len = 0;
 	while (len < max_size && value[len] != '\0') {
@@ -200,6 +211,8 @@ class FERSProducer : public eudaq::Producer {
 		void PublishHvMonitorStatus(bool force);
 		bool RefreshHvMonitorFromHardware(const std::string &reason);
 		bool SetHvOnOff(int board, bool on, const std::string &reason);
+		bool DisableAcceptedTriggers(const std::string &reason);
+		bool EnableAcceptedTriggers(const std::string &reason);
 		void ReleaseLock();
 		bool WaitForRunLoopBodyExit(const std::string &phase, std::chrono::milliseconds timeout);
 		void CleanupFersResources(const std::string &phase, bool detach_shared_memory);
@@ -212,6 +225,9 @@ class FERSProducer : public eudaq::Producer {
 		std::chrono::microseconds m_us_evt_length; // fake event length used in sync
 		std::atomic<bool> m_exit_of_run;
 		std::atomic<bool> m_run_loop_active;
+		std::atomic<int> m_trigger_gate_request{kTriggerGateNoRequest};
+		std::atomic<bool> m_trigger_gate_disabled{false};
+		std::atomic<bool> m_trigger_gate_write_active{false};
 		int no_trigg = -1;
 		int sw_trigger = 0;
 		int spill_detect = 0;
@@ -219,10 +235,17 @@ class FERSProducer : public eudaq::Producer {
 		int disable_ped = 0;
 		bool m_debug_startup = false;
 		bool m_debug_trigger_print = false;
-		bool m_disable_t1_on_stop = false;
+		bool m_trigger_enabled_at_start = true;
+		std::atomic<bool> m_disable_t0_on_stop{true};
+		std::atomic<bool> m_disable_t1_on_stop{true};
 		std::string m_fers_readback_summary;
+		std::array<uint32_t, FERSLIB_MAX_NBRD> m_t0_out_mask{};
 		std::array<uint32_t, FERSLIB_MAX_NBRD> m_t1_out_mask{};
+		std::array<uint32_t, FERSLIB_MAX_NBRD> m_trigger_mask{};
+		std::array<bool, FERSLIB_MAX_NBRD> m_trigger_mask_valid{};
 		std::array<int, FERSLIB_MAX_NBRD> m_start_run_mode{};
+		std::atomic<size_t> m_queued_event_count{0};
+		std::atomic<uint64_t> m_readout_activity_count{0};
 		std::chrono::steady_clock::time_point m_debug_start_run_tp{};
 		std::chrono::steady_clock::time_point m_last_hv_status_publish{};
 
@@ -624,10 +647,202 @@ bool FERSProducer::SetHvOnOff(int board, bool on, const std::string &reason) {
 	return true;
 }
 
+bool FERSProducer::DisableAcceptedTriggers(const std::string &reason) {
+	ScopedAtomicFlag trigger_gate_write_active(m_trigger_gate_write_active);
+	if (!IsValidSharedMemory(shmp)) {
+		SetStatusTag("FERS_TRIGGER_GATE", "ignored: no shared memory");
+		EUDAQ_WARN("FERS trigger disable ignored: shared memory is not attached");
+		return false;
+	}
+
+	int nboards = shmp->connectedboards[fers_group];
+	if (nboards < 0) {
+		nboards = 0;
+	} else if (nboards > FERSLIB_MAX_NBRD) {
+		nboards = FERSLIB_MAX_NBRD;
+	}
+	if (nboards <= 0) {
+		SetStatusTag("FERS_TRIGGER_GATE", "ignored: no boards");
+		EUDAQ_WARN("FERS trigger disable ignored: no connected boards");
+		return false;
+	}
+
+	int ok = 0;
+	int failed = 0;
+	for (int board = 0; board < nboards; board++) {
+		const int board_handle = shmp->handle[fers_group][board];
+		if (board_handle < 0) {
+			++failed;
+			EUDAQ_WARN("FERS trigger disable failed on board "
+				+ std::to_string(board) + ": closed board handle");
+			continue;
+		}
+		const int ret = FERS_WriteRegister(board_handle, a_trg_mask, 0);
+		if (ret != 0) {
+			++failed;
+			EUDAQ_WARN("FERS trigger disable failed on board "
+				+ std::to_string(board)
+				+ ", ret = " + std::to_string(ret)
+				+ ", FERSlib detail: " + FersLastErrorString());
+			continue;
+		}
+		++ok;
+	}
+
+	const std::string status =
+		reason + ": accepted trigger mask ZERO on "
+		+ std::to_string(ok) + "/" + std::to_string(nboards)
+		+ " board(s)";
+	SetStatusTag("FERS_TRIGGER_GATE", status);
+	if (ok > 0) {
+		m_trigger_gate_disabled.store(true, std::memory_order_release);
+		EUDAQ_INFO("FERS: " + status);
+	}
+	return failed == 0 && ok == nboards;
+}
+
+bool FERSProducer::EnableAcceptedTriggers(const std::string &reason) {
+	ScopedAtomicFlag trigger_gate_write_active(m_trigger_gate_write_active);
+	if (!IsValidSharedMemory(shmp)) {
+		SetStatusTag("FERS_TRIGGER_GATE", "ignored: no shared memory");
+		EUDAQ_WARN("FERS trigger enable ignored: shared memory is not attached");
+		return false;
+	}
+
+	int nboards = shmp->connectedboards[fers_group];
+	if (nboards < 0) {
+		nboards = 0;
+	} else if (nboards > FERSLIB_MAX_NBRD) {
+		nboards = FERSLIB_MAX_NBRD;
+	}
+	if (nboards <= 0) {
+		SetStatusTag("FERS_TRIGGER_GATE", "ignored: no boards");
+		EUDAQ_WARN("FERS trigger enable ignored: no connected boards");
+		return false;
+	}
+
+	int ok = 0;
+	int failed = 0;
+	for (int board = 0; board < nboards; board++) {
+		const int board_handle = shmp->handle[fers_group][board];
+		if (board_handle < 0) {
+			++failed;
+			EUDAQ_WARN("FERS trigger enable failed on board "
+				+ std::to_string(board) + ": closed board handle");
+			continue;
+		}
+		if (!m_trigger_mask_valid[board]) {
+			++failed;
+			EUDAQ_WARN("FERS trigger enable failed on board "
+				+ std::to_string(board) + ": no saved configured trigger mask");
+			continue;
+		}
+		const int ret = FERS_WriteRegister(
+			board_handle, a_trg_mask, m_trigger_mask[board]);
+		if (ret != 0) {
+			++failed;
+			EUDAQ_WARN("FERS trigger enable failed on board "
+				+ std::to_string(board)
+				+ ", ret = " + std::to_string(ret)
+				+ ", FERSlib detail: " + FersLastErrorString());
+			continue;
+		}
+		++ok;
+	}
+
+	const std::string status =
+		reason + ": restored accepted trigger mask on "
+		+ std::to_string(ok) + "/" + std::to_string(nboards)
+		+ " board(s)";
+	SetStatusTag("FERS_TRIGGER_GATE", status);
+	if (ok > 0) {
+		m_trigger_gate_disabled.store(false, std::memory_order_release);
+		EUDAQ_INFO("FERS: " + status);
+	}
+	return failed == 0 && ok == nboards;
+}
+
 void FERSProducer::OnUnrecognised(const std::string &cmd,
 		const std::string &param) {
 	if (cmd == "FERS_UPDATE_HV_MONITOR") {
 		RefreshHvMonitorFromHardware("manual");
+		return;
+	}
+	if (cmd == "FERS_SET_TRIGGER_ENABLED") {
+		bool enabled = true;
+		if (!ParseOnOffToken(param, &enabled)) {
+			SetStatusTag("FERS_TRIGGER_GATE", "ignored: invalid enable parameter");
+			EUDAQ_WARN("FERS trigger gate ignored: invalid ON/OFF parameter '"
+				+ param + "'");
+			return;
+		}
+		m_trigger_enabled_at_start = enabled;
+		if (!IsStatus(eudaq::Status::STATE_RUNNING)) {
+			SetStatusTag("FERS_TRIGGER_GATE",
+				std::string("next start: ") + (enabled ? "enabled" : "disabled"));
+			EUDAQ_INFO("FERS: accepted triggers will start "
+				+ std::string(enabled ? "ENABLED" : "DISABLED"));
+			return;
+		}
+		m_trigger_gate_request.store(
+			enabled ? kTriggerGateEnableRequest : kTriggerGateDisableRequest,
+			std::memory_order_release);
+		SetStatusTag("FERS_TRIGGER_GATE",
+			std::string("manual: pending accepted trigger mask ")
+			+ (enabled ? "RESTORE" : "ZERO"));
+		EUDAQ_INFO("FERS: queued accepted-trigger mask "
+			+ std::string(enabled ? "RESTORE" : "ZERO")
+			+ " request for readout thread");
+		return;
+	}
+	if (cmd == "FERS_ENABLE_TRIGGER") {
+		m_trigger_enabled_at_start = true;
+		if (IsStatus(eudaq::Status::STATE_RUNNING)) {
+			m_trigger_gate_request.store(kTriggerGateEnableRequest,
+				std::memory_order_release);
+			SetStatusTag("FERS_TRIGGER_GATE",
+				"manual: pending accepted trigger mask RESTORE");
+			EUDAQ_INFO("FERS: queued accepted-trigger mask RESTORE request for readout thread");
+		} else {
+			SetStatusTag("FERS_TRIGGER_GATE", "next start: enabled");
+			EUDAQ_INFO("FERS: accepted triggers will start ENABLED");
+		}
+		return;
+	}
+	if (cmd == "FERS_DISABLE_TRIGGER") {
+		if (m_trigger_gate_disabled.load(std::memory_order_acquire)) {
+			SetStatusTag("FERS_TRIGGER_GATE", "manual: already disabled");
+			EUDAQ_WARN("FERS trigger disable ignored: accepted trigger mask is already ZERO");
+			return;
+		}
+		m_trigger_enabled_at_start = false;
+		const int previous_request =
+			m_trigger_gate_request.exchange(kTriggerGateDisableRequest,
+				std::memory_order_acq_rel);
+		SetStatusTag("FERS_TRIGGER_GATE", "manual: pending accepted trigger mask ZERO");
+		if (previous_request == kTriggerGateDisableRequest) {
+			EUDAQ_WARN("FERS trigger disable ignored: request already pending");
+		} else {
+			EUDAQ_INFO("FERS: queued accepted-trigger mask ZERO request for readout thread");
+		}
+		return;
+	}
+	if (cmd == "FERS_SET_T0T1_OUT_DISABLE_AT_STOP") {
+		bool enabled = true;
+		if (!ParseOnOffToken(param, &enabled)) {
+			SetStatusTag("FERS_T0T1_OUT_STOP_GATE",
+				"ignored: invalid enable parameter");
+			EUDAQ_WARN("FERS T0/T1-out stop gate ignored: invalid ON/OFF parameter '"
+				+ param + "'");
+			return;
+		}
+		m_disable_t0_on_stop.store(enabled, std::memory_order_release);
+		m_disable_t1_on_stop.store(enabled, std::memory_order_release);
+		SetStatusTag("FERS_T0T1_OUT_STOP_GATE",
+			std::string("next stop: ")
+			+ (enabled ? "T0/T1 ZERO" : "leave configured routing"));
+		EUDAQ_INFO("FERS: T0/T1-out stop disable "
+			+ std::string(enabled ? "ENABLED" : "DISABLED"));
 		return;
 	}
 	if (cmd == "FERS_SET_HV_ONOFF") {
@@ -895,7 +1110,11 @@ void FERSProducer::DoConfigure(){
 	sw_trigger = conf->Get("FERS_SW_TRIGGER", 0);
 	m_debug_startup = conf->Get("FERS_DEBUG_STARTUP", 0);
 	m_debug_trigger_print = conf->Get("FERS_DEBUG_TRIGGER_PRINT", 0);
-	m_disable_t1_on_stop = conf->Get("FERS_DISABLE_T1_ON_STOP", 0);
+	m_trigger_enabled_at_start = conf->Get("FERS_TRIGGER_ENABLED_AT_START", 1);
+	m_disable_t0_on_stop.store(conf->Get("FERS_DISABLE_T0_ON_STOP", 1),
+		std::memory_order_release);
+	m_disable_t1_on_stop.store(conf->Get("FERS_DISABLE_T1_ON_STOP", 1),
+		std::memory_order_release);
 	m_plane_id = conf->Get("EX0_PLANE_ID", 100);
 	m_ms_busy = std::chrono::milliseconds(conf->Get("EX0_DURATION_BUSY_MS", 1000));
 	m_us_evt_length = std::chrono::microseconds(60); // used in readou.
@@ -986,29 +1205,30 @@ void FERSProducer::DoConfigure(){
                 std::cout <<"DCoffset: "<<DCoffset[0]<<", "<< DCoffset[1]<<", "<<DCoffset[2]<<", "<<DCoffset[3]<<std::endl;
 */
 
-
-		ret_dummy = FERS_HV_Get_Imax( shmp->handle[fers_group][kbrd], &fers_dummyvar); // read back from fers
-		if (ret == 0) {
-			EUDAQ_INFO("I max set!");
+			const int cfg_index = FERS_INDEX(shmp->handle[fers_group][kbrd]);
+			Config_t *loaded_cfg =
+				(cfg_index >= 0 && cfg_index < FERSLIB_MAX_NBRD)
+					? FERScfg[cfg_index]
+					: nullptr;
+			ret_dummy = FERS_HV_Get_Imax( shmp->handle[fers_group][kbrd], &fers_dummyvar); // read back from fers
+			if (ret == 0) {
+				EUDAQ_INFO("I max set!");
 			std::cout << "**** readback Imax value: "<< fers_dummyvar << std::endl;
 		} else {
 			EUDAQ_THROW("I max NOT set");
 		}
 		ret_dummy = FERS_HV_Get_Vbias( shmp->handle[fers_group][kbrd], &fers_dummyvar); // read back from fers
 		if (ret == 0) {
-			EUDAQ_INFO("HV bias set!");
-			shmp->HVbias[fers_group][kbrd] = fers_dummyvar;
-			std::string temp=conf->Get("EUDAQ_DC","no data collector");
-			const int cfg_index = FERS_INDEX(shmp->handle[fers_group][kbrd]);
-			Config_t *loaded_cfg =
-				(cfg_index >= 0 && cfg_index < FERSLIB_MAX_NBRD)
-					? FERScfg[cfg_index]
-					: nullptr;
-			std::string cfg_summary = " FERS config readback unavailable";
-			if (loaded_cfg) {
+				EUDAQ_INFO("HV bias set!");
+				shmp->HVbias[fers_group][kbrd] = fers_dummyvar;
+				std::string temp=conf->Get("EUDAQ_DC","no data collector");
+				std::string cfg_summary = " FERS config readback unavailable";
+				if (loaded_cfg) {
 				cfg_summary =
 					" AcquisitionMode=" + std::to_string(loaded_cfg->AcquisitionMode) +
 					" StartRunMode=" + std::to_string(loaded_cfg->StartRunMode) +
+					" TriggerMask=" + std::to_string(loaded_cfg->TriggerMask) +
+					" T0_outMask=" + std::to_string(loaded_cfg->T0_outMask) +
 					" T1_outMask=" + std::to_string(loaded_cfg->T1_outMask) +
 					" HV_Vbias=" + std::to_string(loaded_cfg->HV_Vbias) +
 					" HV_Imax=" + std::to_string(loaded_cfg->HV_Imax);
@@ -1050,9 +1270,17 @@ void FERSProducer::DoConfigure(){
 					+ ", ret = " + std::to_string(mon_ret));
 			}
 
-			// Preserve the low-level T1 LEMO routing loaded from the Janus/FERS config.
-			m_t1_out_mask[kbrd] = FERScfg[FERS_INDEX(shmp->handle[fers_group][kbrd])]->T1_outMask;
-			m_start_run_mode[kbrd] = FERScfg[FERS_INDEX(shmp->handle[fers_group][kbrd])]->StartRunMode;
+			// Preserve the LEMO routing loaded from the Janus/FERS config so a
+			// stop/manual gate can be removed before the next hardware start.
+			if (loaded_cfg) {
+				m_t0_out_mask[kbrd] = loaded_cfg->T0_outMask;
+				m_t1_out_mask[kbrd] = loaded_cfg->T1_outMask;
+				m_trigger_mask[kbrd] = loaded_cfg->TriggerMask;
+				m_trigger_mask_valid[kbrd] = true;
+				m_start_run_mode[kbrd] = loaded_cfg->StartRunMode;
+			} else {
+				m_trigger_mask_valid[kbrd] = false;
+			}
 		} // end loop over boards
 	PublishHvMonitorStatus(true);
 	//stair_do = (bool)(conf->Get("stair_do",0));
@@ -1072,6 +1300,10 @@ void FERSProducer::DoConfigure(){
 //----------DOC-MARK-----BEG*RUN-----DOC-MARK----------
 void FERSProducer::DoStartRun(){
 	m_exit_of_run.store(false, std::memory_order_release);
+	m_trigger_gate_request.store(kTriggerGateNoRequest, std::memory_order_release);
+	m_trigger_gate_disabled.store(false, std::memory_order_release);
+	m_queued_event_count.store(0, std::memory_order_release);
+	m_readout_activity_count.store(0, std::memory_order_release);
 	m_debug_start_run_tp = std::chrono::steady_clock::now();
 	if (m_debug_startup) {
 		SetStatusTag("FERS_DBG_LAST_DQ", "NA");
@@ -1081,16 +1313,56 @@ void FERSProducer::DoStartRun(){
 	std::chrono::time_point<std::chrono::high_resolution_clock> tp_start_aq = std::chrono::high_resolution_clock::now();
 	shmp->FERS_Aqu_start_time_us=tp_start_aq;
 
-	if (!sw_trigger) {
-		// Restore T1 routing before acquisition starts to avoid slow USB register writes on an active stream.
-		DebugStartupCheckpoint("start_before_restore_t1");
-		for (int brd = 0; brd < shmp->connectedboards[fers_group]; brd++) {
-			FERS_WriteRegister(shmp->handle[fers_group][brd], a_t1_out_mask, m_t1_out_mask[brd]);
+	DebugStartupCheckpoint("start_before_set_trigger_mask");
+	int applied_trigger_masks = 0;
+	for (int brd = 0; brd < shmp->connectedboards[fers_group]; brd++) {
+		uint32_t trigger_mask = 0;
+		if (m_trigger_enabled_at_start) {
+			if (!m_trigger_mask_valid[brd]) {
+				EUDAQ_WARN("FERS: no saved trigger mask for board "
+					+ std::to_string(brd) + "; leaving current register value");
+				continue;
+			}
+			trigger_mask = m_trigger_mask[brd];
 		}
-		EUDAQ_INFO("FERS: Restored configured T1 LEMO routing");
-		DebugStartupCheckpoint("start_after_restore_t1");
+		const int ret = FERS_WriteRegister(
+			shmp->handle[fers_group][brd], a_trg_mask, trigger_mask);
+		if (ret != 0) {
+			EUDAQ_WARN("FERS: failed to set accepted trigger mask before start on board "
+				+ std::to_string(brd)
+				+ ", ret = " + std::to_string(ret)
+				+ ", FERSlib detail: " + FersLastErrorString());
+			continue;
+		}
+		++applied_trigger_masks;
+	}
+	if (applied_trigger_masks > 0) {
+		m_trigger_gate_disabled.store(!m_trigger_enabled_at_start,
+			std::memory_order_release);
+		SetStatusTag("FERS_TRIGGER_GATE",
+			std::string(m_trigger_enabled_at_start
+				? "enabled at start" : "disabled at start"));
+		EUDAQ_INFO("FERS: accepted triggers "
+			+ std::string(m_trigger_enabled_at_start ? "ENABLED" : "DISABLED")
+			+ " before hardware start");
+	}
+	DebugStartupCheckpoint("start_after_set_trigger_mask");
+
+	if (!sw_trigger) {
+		// Restore configured LEMO routing before acquisition starts.  This
+		// returns T0/T1 to the FERS-tab configuration after any previous stop
+		// gate wrote the output routing registers to ZERO.
+		DebugStartupCheckpoint("start_before_restore_trigger_outputs");
+		for (int brd = 0; brd < shmp->connectedboards[fers_group]; brd++) {
+			FERS_WriteRegister(shmp->handle[fers_group][brd],
+					   a_t0_out_mask, m_t0_out_mask[brd]);
+			FERS_WriteRegister(shmp->handle[fers_group][brd],
+					   a_t1_out_mask, m_t1_out_mask[brd]);
+		}
+		EUDAQ_INFO("FERS: Restored configured T0/T1 LEMO routing before hardware start");
+		DebugStartupCheckpoint("start_after_restore_trigger_outputs");
 	} else {
-		DebugStartupCheckpoint("start_skip_restore_t1");
+		DebugStartupCheckpoint("start_skip_restore_trigger_outputs");
 	}
 
 	int start_mode = shmp->connectedboards[fers_group] > 0 ? m_start_run_mode[0] : STARTRUN_ASYNC;
@@ -1133,36 +1405,116 @@ void FERSProducer::DoStartRun(){
 
 //----------DOC-MARK-----BEG*STOP-----DOC-MARK----------
 void FERSProducer::DoStopRun(){
-	m_exit_of_run.store(true, std::memory_order_release);
-	EUDAQ_INFO("FERS: Stop requested; waiting for readout loop before stopping acquisition");
-	WaitForRunLoopBodyExit("stop", std::chrono::seconds(2));
-
+	const int pending_trigger_gate_request =
+		m_trigger_gate_request.exchange(kTriggerGateNoRequest,
+			std::memory_order_acq_rel);
+	const bool manual_trigger_gate_active =
+		m_trigger_gate_disabled.load(std::memory_order_acquire) ||
+		m_trigger_gate_write_active.load(std::memory_order_acquire) ||
+		pending_trigger_gate_request == kTriggerGateDisableRequest;
+	const bool disable_t0_on_stop =
+		m_disable_t0_on_stop.load(std::memory_order_acquire);
+	const bool disable_t1_on_stop =
+		m_disable_t1_on_stop.load(std::memory_order_acquire);
+	int nboards = 0;
 	if (IsValidSharedMemory(shmp)) {
-		int nboards = shmp->connectedboards[fers_group];
+		nboards = shmp->connectedboards[fers_group];
 		if (nboards < 0) {
 			nboards = 0;
-		}
-		if (nboards > FERSLIB_MAX_NBRD) {
+		} else if (nboards > FERSLIB_MAX_NBRD) {
 			nboards = FERSLIB_MAX_NBRD;
 		}
-		int start_mode = nboards > 0 ? m_start_run_mode[0] : STARTRUN_ASYNC;
-		int ret = FERS_StopAcquisition(
-			shmp->handle[fers_group],
-			nboards,
-			start_mode,
-			GetRunNumber());
-		if (ret != 0) {
-			EUDAQ_THROW("FERS_StopAcquisition failed with ret = " + std::to_string(ret));
-		}
-		if (m_disable_t1_on_stop && !sw_trigger) {
+	}
+
+	// Gate the FERS trigger outputs before stopping acquisition.  In coDAQ the
+	// FERS T0-OUT is commonly routed to the DRS trigger input; if T0-OUT stays
+	// active while the stop propagates, DRS can receive extra triggers after the
+	// FERS stream is already stopping.
+	if (nboards > 0) {
+		if (!sw_trigger && (disable_t0_on_stop || disable_t1_on_stop)) {
 			for (int brd = 0; brd < nboards; brd++) {
-				FERS_WriteRegister(shmp->handle[fers_group][brd], a_t1_out_mask, 0);
+				if (disable_t0_on_stop) {
+					const int gate_ret = FERS_WriteRegister(
+						shmp->handle[fers_group][brd],
+						a_t0_out_mask, 0);
+					if (gate_ret != 0) {
+						EUDAQ_WARN("FERS: failed to gate T0-OUT before stop on board "
+							   + std::to_string(brd) + ", ret="
+							   + std::to_string(gate_ret));
+					}
+				}
+				if (disable_t1_on_stop) {
+					const int gate_ret = FERS_WriteRegister(
+						shmp->handle[fers_group][brd],
+						a_t1_out_mask, 0);
+					if (gate_ret != 0) {
+						EUDAQ_WARN("FERS: failed to gate T1-OUT before stop on board "
+							   + std::to_string(brd) + ", ret="
+							   + std::to_string(gate_ret));
+					}
+				}
 			}
-			EUDAQ_INFO("FERS: T1 LEMO routing disabled after acquisition stop");
+			if (disable_t0_on_stop) {
+				EUDAQ_INFO("FERS: T0-OUT gated to ZERO before hardware stop");
+			}
+			if (disable_t1_on_stop) {
+				EUDAQ_INFO("FERS: T1-OUT gated to ZERO before hardware stop");
+			}
+		} else if (manual_trigger_gate_active) {
+			EUDAQ_INFO("FERS: manual trigger gate requested/applied; stop-time T0/T1 output gate disabled by configuration");
+		}
+
+		// Stop the board after the trigger outputs are gated.  FERSlib then
+		// enters ROSTATUS_EMPTYING while its receiver threads pull the tail of
+		// the hardware/transport buffers.  Keep this producer's RunLoop alive
+		// during that phase so those tail events are still converted and sent
+		// to the DataCollector.
+		EUDAQ_INFO("FERS: issuing hardware stop before draining readout buffers");
+		const int start_mode = m_start_run_mode[0];
+		const int stop_ret = FERS_StopAcquisition(
+			shmp->handle[fers_group], nboards, start_mode, GetRunNumber());
+		if (stop_ret != 0) {
+			EUDAQ_THROW("FERS_StopAcquisition failed with ret = "
+				    + std::to_string(stop_ret));
 		}
 	}
+
+	const auto drain_deadline =
+		std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	auto quiet_since = std::chrono::steady_clock::now();
+	uint64_t last_activity =
+		m_readout_activity_count.load(std::memory_order_acquire);
+	bool drained = false;
+	while (std::chrono::steady_clock::now() < drain_deadline) {
+		const int receivers_running = FersRunningCount();
+		const size_t queued =
+			m_queued_event_count.load(std::memory_order_acquire);
+		const uint64_t activity =
+			m_readout_activity_count.load(std::memory_order_acquire);
+		if (receivers_running > 0 || queued > 0 || activity != last_activity) {
+			quiet_since = std::chrono::steady_clock::now();
+			last_activity = activity;
+		} else if (std::chrono::steady_clock::now() - quiet_since >=
+			   std::chrono::milliseconds(250)) {
+			drained = true;
+			break;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	if (drained) {
+		EUDAQ_INFO("FERS: hardware and producer readout buffers drained");
+	} else {
+		EUDAQ_WARN("FERS: readout drain timed out after 5000 ms; queued="
+			   + std::to_string(
+				m_queued_event_count.load(std::memory_order_acquire))
+			   + " receivers=" + std::to_string(FersRunningCount()));
+	}
+
+	m_exit_of_run.store(true, std::memory_order_release);
+	WaitForRunLoopBodyExit("stop after drain", std::chrono::seconds(2));
 	m_conn_evque.clear();
 	m_conn_ev.clear();
+	m_queued_event_count.store(0, std::memory_order_release);
 }
 
 //----------DOC-MARK-----BEG*RST-----DOC-MARK----------
@@ -1308,6 +1660,15 @@ void FERSProducer::RunLoop(){
 	while(!m_exit_of_run.load(std::memory_order_acquire)){
 
 
+			const int trigger_gate_request =
+				m_trigger_gate_request.exchange(kTriggerGateNoRequest,
+					std::memory_order_acq_rel);
+			if (trigger_gate_request == kTriggerGateEnableRequest) {
+				EnableAcceptedTriggers("manual/readout");
+			} else if (trigger_gate_request == kTriggerGateDisableRequest) {
+				DisableAcceptedTriggers("manual/readout");
+			}
+
 			auto tp_trigger = std::chrono::steady_clock::now();
 			auto tp_end_of_busy = tp_trigger + m_ms_busy;
 
@@ -1396,6 +1757,9 @@ void FERSProducer::RunLoop(){
 				}
 
 				debug_note_read(debug_read_api, iibrd, DataQualifier, nb, status, debug_read_call_ms, Event);
+				if (nb > 0) {
+					m_readout_activity_count.fetch_add(1, std::memory_order_acq_rel);
+				}
 
 				if(nb>0 && IsFersServiceData(DataQualifier) && Event) {
 					UpdateServiceReadback(iibrd, *static_cast<ServEvent_t*>(Event));
@@ -1408,6 +1772,7 @@ void FERSProducer::RunLoop(){
 					SpectEvent_t* EventSpect = (SpectEvent_t*)Event;
 					debug_log_first_accepted(iibrd, DataQualifier, *EventSpect);
 					m_conn_evque[iibrd].push_back(*EventSpect);
+					m_queued_event_count.fetch_add(1, std::memory_order_acq_rel);
 					if(EventSpect->trigger_id > shmp->FERS_last_trigID[fers_group][iibrd]){
 						shmp->FERS_last_event_time_us=std::chrono::high_resolution_clock::now();
 						shmp->FERS_last_trigID[fers_group][iibrd] = EventSpect->trigger_id;
@@ -1432,6 +1797,9 @@ void FERSProducer::RunLoop(){
 				    
 				}
 				debug_note_read("FERS_GetEvent", bindex, DataQualifier, nb, status, debug_read_call_ms, Event);
+				if (nb > 0) {
+					m_readout_activity_count.fetch_add(1, std::memory_order_acq_rel);
+				}
 				if(nb>0 && IsFersServiceData(DataQualifier) && Event) {
 					UpdateServiceReadback(bindex, *static_cast<ServEvent_t*>(Event));
 					PublishHvMonitorStatus(false);
@@ -1442,6 +1810,7 @@ void FERSProducer::RunLoop(){
 					SpectEvent_t* EventSpect = (SpectEvent_t*)Event;
 					debug_log_first_accepted(bindex, DataQualifier, *EventSpect);
 					m_conn_evque[bindex].push_back(*EventSpect);
+					m_queued_event_count.fetch_add(1, std::memory_order_acq_rel);
 				}
 			   } // end of - read all data from the boards
 			} // choose read method
@@ -1510,6 +1879,7 @@ void FERSProducer::RunLoop(){
                 			if(ev_front.trigger_id == trigger_n){
                         			m_conn_ev[ibrd]=ev_front;
                         			conn_evque.second.pop_front();
+						m_queued_event_count.fetch_sub(1, std::memory_order_acq_rel);
 						bCntr++;
 						processed_boards.insert(ibrd);
 	                		}

@@ -1,6 +1,5 @@
 #include "ui_euRun.h"
 #include "RunControlModel.hh"
-#include "scanHelper.hh"
 
 #include <QFileDialog>
 #include <QMainWindow>
@@ -49,16 +48,14 @@ private slots:
   void on_btnStart_clicked();
   void on_btnSetRunNumber_clicked();
   void on_txtNextRunNumber_returnPressed();
+  void on_chkFersTriggerEnabled_toggled(bool checked);
+  void on_chkFersT0T1OutDisableAtStop_toggled(bool checked);
   void on_btnStop_clicked();
   void on_btnReset_clicked();
   void on_btnTerminate_clicked();
   void on_btnLog_clicked();
   void on_btnLoadDataPath_clicked();
   void onCustomContextMenu(const QPoint &point);
-
-  void on_btn_LoadScanFile_clicked();
-  void on_btnStartScan_clicked();
-  void nextStep();
 
 private:
   eudaq::Status::State updateInfos();
@@ -72,10 +69,6 @@ private:
   bool checkFile(QString file, QString usecase);
   bool applyManualRunNumber(bool warn_if_empty);
 
-  bool readScanConfig();
-  bool allConnectionsInState(eudaq::Status::State state);
-  bool checkEventsInStep();
-  int getEventsCurrent();
   void store_config();
   QString getSelectedDataPath() const;
   QString getRunDirectory(uint32_t run_n) const;
@@ -85,8 +78,13 @@ private:
   void applyDrsPayloadModeToRunConfig();
   void applyEventBuildModeToRunConfig();
   void setupDevicesTab();
+  void syncDeviceBoardCounts();
   void requestFersHvMonitorUpdate();
   void requestFersHvSwitch(int board, bool on);
+  void requestFersTriggerSetEnabled(bool enabled);
+  void applyFersTriggerStartStateToRunConfig();
+  void requestFersT0T1OutDisableAtStop(bool enabled);
+  void applyFersT0T1OutDisableAtStopToRunConfig();
   void showOperationState(const QString &state, const QString &color);
   void refreshConfiguredOutputTargets();
   void saveConfigurationSnapshot(const QString &path,
@@ -104,13 +102,8 @@ private:
   QMenu* contextMenu;
   bool m_lastexit_success;
   eudaq::LogSender m_log;
-  bool m_scan_active;
-  bool m_scan_interrupt_received;
   bool m_save_config_at_run_start;
   std::string m_runcontrol_address;
-  QTimer m_scanningTimer;
-  std::shared_ptr<eudaq::Configuration> m_scan_config;
-  Scan m_scan;
   QTabWidget *m_main_tabs;
   CalvisionConfTab *m_conf_tab;
   CalvisionDeviceTab *m_device_tab;
@@ -118,6 +111,4 @@ private:
   CalvisionFersTab *m_fers_tab;
   CalvisionLogTab *m_log_tab;
   CalvisionMonitorTab *m_monitor_tab;
-
-  void updateProgressBar();
 };

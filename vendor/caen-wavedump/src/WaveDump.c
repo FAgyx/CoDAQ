@@ -384,7 +384,12 @@ int DoProgramDigitizer(int handle, WaveDumpConfig_t* WDcfg, CAEN_DGTZ_BoardInfo_
     }
 	
     ret |= CAEN_DGTZ_SetMaxNumEventsBLT(handle, WDcfg->NumEvents);
-    ret |= CAEN_DGTZ_SetAcquisitionMode(handle, CAEN_DGTZ_SW_CONTROLLED);
+    ret |= CAEN_DGTZ_SetAcquisitionMode(handle, WDcfg->AcqMode);
+    const uint32_t gpi_start_on_edge =
+        (WDcfg->AcqMode == CAEN_DGTZ_S_IN_CONTROLLED &&
+         WDcfg->GpiStartOnEdge) ? (1u << 11) : 0;
+    ret |= WriteRegisterBitmask(handle, CAEN_DGTZ_ACQ_CONTROL_ADD,
+                                gpi_start_on_edge, 1u << 11);
     ret |= CAEN_DGTZ_SetExtTriggerInputMode(handle, WDcfg->ExtTriggerMode);
 
     if ((BoardInfo.FamilyCode == CAEN_DGTZ_XX740_FAMILY_CODE) || (BoardInfo.FamilyCode == CAEN_DGTZ_XX742_FAMILY_CODE)){

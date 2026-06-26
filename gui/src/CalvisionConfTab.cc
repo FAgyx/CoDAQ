@@ -2,18 +2,20 @@
 
 #include <algorithm>
 #include <map>
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
-#include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
+#include <QIntValidator>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLayoutItem>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QSaveFile>
 #include <QScrollArea>
 #include <QSettings>
 #include <QStringList>
@@ -21,8 +23,197 @@
 #include <QVBoxLayout>
 
 namespace {
-QString defaultConfTemplatePath() {
-  return "config/daq.conf";
+QString internalConfTemplatePath() {
+  return QDir::temp().filePath(
+      QString("codaq_conf_%1.conf")
+          .arg(QCoreApplication::applicationPid()));
+}
+
+QString lastRuntimeConfigurationPath() {
+  const QString root =
+      QString::fromLocal8Bit(qgetenv("CODAQ_ROOT")).trimmed();
+  if (!root.isEmpty()) {
+    return QDir(root).absoluteFilePath("codaq_last.conf");
+  }
+
+  const QString cwd = QDir::currentPath();
+  if (QFileInfo(QDir(cwd).filePath("config/fers/param_defs.txt")).exists()) {
+    return QDir(cwd).absoluteFilePath("codaq_last.conf");
+  }
+
+  const QString app_dir = QCoreApplication::applicationDirPath();
+  const QStringList candidates = {
+      QDir(app_dir).absoluteFilePath("../../.."),
+      QDir(app_dir).absoluteFilePath("../.."),
+      QDir(app_dir).absoluteFilePath("..")
+  };
+  for (const QString &candidate : candidates) {
+    if (QFileInfo(QDir(candidate).filePath("config/fers/param_defs.txt")).exists()) {
+      return QDir(candidate).absoluteFilePath("codaq_last.conf");
+    }
+  }
+
+  return QDir(cwd).absoluteFilePath("codaq_last.conf");
+}
+
+bool readTextFile(const QString &path, QString *contents, QString *error) {
+  QFile file(path);
+  if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+    if (error) {
+      *error = file.errorString();
+    }
+    return false;
+  }
+  QTextStream in(&file);
+  if (contents) {
+    *contents = in.readAll();
+  }
+  return true;
+}
+
+QString legacyRuntimeConfiguration() {
+  QSettings settings("Calvision", "coDAQ");
+  settings.beginGroup("euRun2/conf");
+  const QString contents = settings.value("runtimeConfig").toString();
+  settings.endGroup();
+  return contents;
+}
+
+void clearLegacyRuntimeConfiguration() {
+  QSettings settings("Calvision", "coDAQ");
+  settings.beginGroup("euRun2/conf");
+  settings.remove("runtimeConfig");
+  settings.remove("templateConfigFile");
+  settings.endGroup();
+}
+
+QString defaultRuntimeConfiguration() {
+  return QStringLiteral(R"CODAQ([RunControl]
+config_log_path = "./"
+EUDAQ_CTRL_PRODUCER_LAST_START = my_fers0,my_fers1
+EUDAQ_CTRL_PRODUCER_FIRST_STOP = my_fers1,my_fers0
+EUDAQ_CTRL_PRODUCER_STOP_DRAIN_MS = 3000
+ADDITIONAL_DISPLAY_NUMBERS = "log,_SERVER,my_fers0,FERS_INFO,my_fers1,FERS_INFO"
+
+[DataCollector.my_dc0]
+EUDAQ_MN =
+EUDAQ_FW = native
+EUDAQ_FW_PATTERN = run$3R$X
+EUDAQ_DATACOL_SEND_MONITOR_FRACTION = 10
+FERS_PARALLEL_EVENT_BUILDER = 1
+FERS_EVENT_BUILDER_THREADS = 4
+FERS_EVENT_BUILDER_RING_SIZE = 65536
+FERS_EVENT_BUILDER_QUEUE_SIZE = 65536
+FERS_EVENT_WRITER_QUEUE_MB = 512
+FERS_EVENT_BUILDER_DROP_ON_FULL = 0
+FERS_EVENT_BUILDER_FULL_MASK = 31
+FERS_ENABLE_EVENT_SYNC = 1
+FERS_SYNC_EXPECTED_CONNECTIONS = 5
+FERS_SYNC_DROP_WARN_EVERY = 1000
+FERS_MONITOR_DRS_MAX_SAMPLES = 20
+FERS_LATEST_EVENT_DUMP_ENABLE = 1
+FERS_LATEST_EVENT_DUMP_HZ = 1
+FERS_LATEST_EVENT_DUMP_FILE = latest_event.raw
+FERS_HISTOGRAM_ENABLE = 1
+FERS_HISTOGRAM_FILE = fers_histograms.bin
+FERS_HISTOGRAM_PUBLISH_SECONDS = 2
+FERS_HISTOGRAM_QUEUE_SIZE = 65536
+FERS_DISABLE_PRINT = 1
+PRIOR_TIMESTAMP = 0
+
+[Producer.my_drs0]
+EUDAQ_DC = my_dc0
+DRS_PLANE_ID = 20
+DRS_DURATION_BUSY_MS = 1
+DRS_ENABLE_TIMESTAMP = 1
+DRS_ENABLE_TRIGERNUMBER = 1
+DRS_DEBUG_TRIGGER_PRINT = 0
+DRS_PAYLOAD_MODE = decoded
+DRS_CORRECTION_TABLE_DIR = drs_correction
+DRS_DEV_LOCK_PATH = mydrs0
+DRS_CONF_FILE = "config/drs/WaveDumpConfig_X742.txt"
+DRS_BASELINE_CORR = 1
+
+[Producer.my_drs1]
+EUDAQ_DC = my_dc0
+DRS_PLANE_ID = 21
+DRS_DURATION_BUSY_MS = 1
+DRS_ENABLE_TIMESTAMP = 1
+DRS_ENABLE_TRIGERNUMBER = 1
+DRS_DEBUG_TRIGGER_PRINT = 0
+DRS_PAYLOAD_MODE = decoded
+DRS_CORRECTION_TABLE_DIR = drs_correction
+DRS_DEV_LOCK_PATH = mydrs1
+DRS_CONF_FILE = "config/drs/WaveDumpConfig_X742.txt"
+DRS_BASELINE_CORR = 1
+
+[Producer.my_drs2]
+EUDAQ_DC = my_dc0
+DRS_PLANE_ID = 22
+DRS_DURATION_BUSY_MS = 1
+DRS_ENABLE_TIMESTAMP = 1
+DRS_ENABLE_TRIGERNUMBER = 1
+DRS_DEBUG_TRIGGER_PRINT = 0
+DRS_PAYLOAD_MODE = decoded
+DRS_CORRECTION_TABLE_DIR = drs_correction
+DRS_DEV_LOCK_PATH = mydrs2
+DRS_CONF_FILE = "config/drs/WaveDumpConfig_X742.txt"
+DRS_BASELINE_CORR = 1
+
+[Producer.my_fers0]
+EUDAQ_DC = my_dc0
+EX0_PLANE_ID = 0
+EX0_DURATION_BUSY_MS = 1
+EX0_ENABLE_TIMESTAMP = 1
+EX0_ENABLE_TRIGERNUMBER = 1
+FERS_DEV_LOCK_PATH = myfers0
+FERS_CONF_FILE = "config/fers/config_last.txt"
+FERS_DisablePedestalCalibration = 0
+FERS_SPILL_DETECT = 0
+FERS_SW_TRIGGER = 0
+FERS_NO_TRIGG = -1
+FERS_DEBUG_STARTUP = 0
+FERS_DEBUG_TRIGGER_PRINT = 0
+FERS_TRIGGER_ENABLED_AT_START = 1
+FERS_DISABLE_T0_ON_STOP = 1
+FERS_DISABLE_T1_ON_STOP = 1
+FERS_DIRECT_READ = 1
+FERS_RO_MODE = 0
+FERS_ACQ_MODE = 1
+
+[Producer.my_fers1]
+EUDAQ_DC = my_dc0
+EX0_PLANE_ID = 1
+EX0_DURATION_BUSY_MS = 1
+EX0_ENABLE_TIMESTAMP = 1
+EX0_ENABLE_TRIGERNUMBER = 1
+FERS_DEV_LOCK_PATH = myfers1
+FERS_CONF_FILE = "config/fers/config_last.txt"
+FERS_DisablePedestalCalibration = 0
+FERS_SPILL_DETECT = 0
+FERS_SW_TRIGGER = 0
+FERS_NO_TRIGG = -1
+FERS_DEBUG_STARTUP = 0
+FERS_DEBUG_TRIGGER_PRINT = 0
+FERS_TRIGGER_ENABLED_AT_START = 1
+FERS_DISABLE_T0_ON_STOP = 1
+FERS_DISABLE_T1_ON_STOP = 1
+FERS_DIRECT_READ = 1
+FERS_RO_MODE = 0
+FERS_ACQ_MODE = 1
+)CODAQ");
+}
+
+QString migrateRuntimeConfiguration(QString contents, bool *changed = nullptr) {
+  const QString before = contents;
+  contents.replace("FERS_CONF_FILE = \"config/fers/Janus_Config.txt\"",
+                   "FERS_CONF_FILE = \"config/fers/config_last.txt\"");
+  contents.replace("FERS_CONF_FILE = config/fers/Janus_Config.txt",
+                   "FERS_CONF_FILE = config/fers/config_last.txt");
+  if (changed) {
+    *changed = (contents != before);
+  }
+  return contents;
 }
 
 bool parseSectionHeader(const QString &line, QString *section) {
@@ -115,12 +306,46 @@ QString sharedKey(const QString &family, const QString &key) {
 }
 
 bool hideFromConfTab(const QString &section, const QString &key) {
-  if (!deviceFamily(section).isEmpty()) {
-    return true;
+  const QString family = deviceFamily(section);
+  if (family == "Producer.my_drs*") {
+    // These values are derived from the Devices/DRS tabs or from run output
+    // selection.  The remaining DRS producer values are genuine shared
+    // runtime controls and are shown once in the Conf tab.
+    return key == "EUDAQ_DC" ||
+           key == "DRS_PLANE_ID" ||
+           key == "DRS_PAYLOAD_MODE" ||
+           key == "DRS_CORRECTION_TABLE_DIR" ||
+           key == "DRS_DEV_LOCK_PATH" ||
+           key == "DRS_CONF_FILE" ||
+           key == "DRS_BASELINE_CORR";
   }
-  return section == "RunControl" &&
-         (key == "EUDAQ_CTRL_PRODUCER_LAST_START" ||
-          key == "EUDAQ_CTRL_PRODUCER_FIRST_STOP");
+  if (family == "Producer.my_fers*") {
+    // Per-board routing, identity, mapped Janus file, readout mode, and stop
+    // output gating are generated by the Devices/FERS/Run Control tabs.  Other
+    // producer controls are shared by every FERS board and remain editable here.
+    return key == "EUDAQ_DC" ||
+           key == "EX0_PLANE_ID" ||
+           key == "FERS_DEV_LOCK_PATH" ||
+           key == "FERS_CONF_FILE" ||
+           key == "FERS_RO_MODE" ||
+           key == "FERS_TRIGGER_ENABLED_AT_START" ||
+           key == "FERS_DISABLE_T0_ON_STOP" ||
+           key == "FERS_DISABLE_T1_ON_STOP";
+  }
+  if (section == "RunControl") {
+    return key == "config_log_path" ||
+           key == "EUDAQ_CTRL_PRODUCER_LAST_START" ||
+           key == "EUDAQ_CTRL_PRODUCER_FIRST_STOP" ||
+           key == "EUDAQ_CTRL_PRODUCER_STOP_DRAIN_MS" ||
+           key == "ADDITIONAL_DISPLAY_NUMBERS";
+  }
+  if (section == "DataCollector.my_dc0") {
+    return key == "FERS_PARALLEL_EVENT_BUILDER" ||
+           key == "FERS_EVENT_BUILDER_FULL_MASK" ||
+           key == "FERS_ENABLE_EVENT_SYNC" ||
+           key == "FERS_SYNC_EXPECTED_CONNECTIONS";
+  }
+  return false;
 }
 
 void appendUnique(QStringList *items, const QString &item) {
@@ -143,7 +368,6 @@ struct SharedCandidate {
 
 CalvisionConfTab::CalvisionConfTab(QWidget *parent)
     : QWidget(parent),
-      m_path(nullptr),
       m_scroll(nullptr),
       m_form_layout(nullptr),
       m_status(nullptr),
@@ -157,27 +381,27 @@ void CalvisionConfTab::setupUi() {
   QVBoxLayout *layout = new QVBoxLayout(this);
 
   QLabel *intro = new QLabel(
-      "Edit global configuration values used by the Devices tab. DRS/FERS "
-      "producer sections are handled by the Devices, DRS, and FERS tabs, so "
-      "they are hidden here but preserved when saving. Commented lines are "
-      "skipped and are not written back. Init saves this clean template first, "
-      "then generates the temporary /tmp coDAQ config from it.",
+      "Edit run-time settings here. The GUI owns and persists this "
+      "configuration in ./codaq_last.conf; there is no external daq.conf. "
+      "DRS producer settings are shared by all DRS boards, and FERS producer "
+      "settings are shared by all FERS boards. Per-board identities, hardware "
+      "configuration files, payload/event-building modes, output paths, and "
+      "start/stop sequencing are controlled by their dedicated GUI fields and "
+      "therefore remain hidden here. Init saves these settings and generates "
+      "the temporary /tmp coDAQ configuration.",
       this);
   intro->setWordWrap(true);
   layout->addWidget(intro);
 
-  QHBoxLayout *path_layout = new QHBoxLayout();
-  path_layout->addWidget(new QLabel("Template:", this));
-  m_path = new QLineEdit(this);
-  path_layout->addWidget(m_path);
-
-  QPushButton *browse = new QPushButton("Browse", this);
-  QPushButton *reload = new QPushButton("Reload", this);
+  QHBoxLayout *actions = new QHBoxLayout();
+  actions->addStretch(1);
+  QPushButton *reload = new QPushButton("Reload Saved", this);
+  QPushButton *defaults = new QPushButton("Restore Defaults", this);
   QPushButton *save = new QPushButton("Save", this);
-  path_layout->addWidget(browse);
-  path_layout->addWidget(reload);
-  path_layout->addWidget(save);
-  layout->addLayout(path_layout);
+  actions->addWidget(reload);
+  actions->addWidget(defaults);
+  actions->addWidget(save);
+  layout->addLayout(actions);
 
   m_scroll = new QScrollArea(this);
   m_scroll->setWidgetResizable(true);
@@ -192,81 +416,111 @@ void CalvisionConfTab::setupUi() {
   m_status->setWordWrap(true);
   layout->addWidget(m_status);
 
-  connect(browse, &QPushButton::clicked, this, [this]() {
-    const QString start_dir =
-        QFileInfo(templatePath()).exists()
-            ? QFileInfo(templatePath()).absolutePath()
-            : QDir::currentPath();
-    QString file = QFileDialog::getOpenFileName(
-        this, "Select config template", start_dir, "Config files (*.conf);;All files (*)");
-    if (file.isEmpty()) {
-      return;
-    }
-    setTemplatePath(file);
-  });
-
   connect(reload, &QPushButton::clicked, this, [this]() {
     if (!m_dirty || QMessageBox::question(
-            this, "Reload config",
-            "Discard unsaved changes and reload the template file?",
+            this, "Reload settings",
+            "Discard unsaved changes and reload the saved GUI settings?",
             QMessageBox::Ok | QMessageBox::Cancel) == QMessageBox::Ok) {
-      loadTemplate();
+      loadSettings();
     }
+  });
+
+  connect(defaults, &QPushButton::clicked, this, [this]() {
+    if (QMessageBox::question(
+            this, "Restore defaults",
+            "Replace the current Conf-tab values with built-in defaults?",
+            QMessageBox::Ok | QMessageBox::Cancel) != QMessageBox::Ok) {
+      return;
+    }
+    if (!writeInternalTemplate(defaultRuntimeConfiguration()) ||
+        !loadTemplate()) {
+      return;
+    }
+    m_dirty = true;
+    setStatus("Defaults loaded. Click Save, Init, or Configure to persist them.");
   });
 
   connect(save, &QPushButton::clicked, this, [this]() {
     saveTemplate();
   });
 
-  connect(m_path, &QLineEdit::editingFinished, this, [this]() {
-    const QString normalized = normalizedTemplatePath(m_path->text());
-    if (normalized != m_path->text()) {
-      m_path->setText(normalized);
-    }
-    loadTemplate();
-    saveSettings();
-  });
-
 }
 
 void CalvisionConfTab::loadSettings() {
-  QSettings settings("Calvision", "coDAQ");
-  settings.beginGroup("euRun2/conf");
-  QString path = settings.value("templateConfigFile",
-                                defaultTemplatePath()).toString();
-  settings.endGroup();
-  setTemplatePath(path);
-}
-
-QString CalvisionConfTab::defaultTemplatePath() const {
-  return defaultConfTemplatePath();
-}
-
-bool CalvisionConfTab::isGeneratedDeviceConfig(const QString &path) const {
-  const QFileInfo info(path);
-  return info.fileName().startsWith("codaq_devices_") &&
-         info.fileName().endsWith(".conf");
-}
-
-QString CalvisionConfTab::normalizedTemplatePath(const QString &path) const {
-  QString trimmed = path.trimmed();
-  if (trimmed.isEmpty() || isGeneratedDeviceConfig(trimmed)) {
-    trimmed = defaultTemplatePath();
+  const QString last_path = lastRuntimeConfigurationPath();
+  QString contents;
+  QString source;
+  if (QFile::exists(last_path)) {
+    QString error;
+    if (!readTextFile(last_path, &contents, &error)) {
+      setStatus("Could not read saved Conf-tab settings from " + last_path +
+                ": " + error);
+      return;
+    }
+    source = last_path;
   }
-  return trimmed;
+
+  if (contents.trimmed().isEmpty()) {
+    contents = legacyRuntimeConfiguration();
+    if (!contents.trimmed().isEmpty()) {
+      source = "legacy Qt settings";
+    } else {
+      contents = defaultRuntimeConfiguration();
+      source = "built-in defaults";
+    }
+    if (!writeLastConfiguration(contents)) {
+      return;
+    }
+  }
+
+  bool migrated = false;
+  contents = migrateRuntimeConfiguration(contents, &migrated);
+  if (migrated && !writeLastConfiguration(contents)) {
+    return;
+  }
+
+  clearLegacyRuntimeConfiguration();
+  if (writeInternalTemplate(contents) && loadTemplate()) {
+    setStatus("Loaded Conf-tab settings from " + source +
+              "; persistent copy is " + last_path + ".");
+  }
 }
 
 QString CalvisionConfTab::templatePath() const {
-  return normalizedTemplatePath(m_path ? m_path->text() : QString());
+  return internalConfTemplatePath();
 }
 
-void CalvisionConfTab::setTemplatePath(const QString &path) {
-  const QString normalized = normalizedTemplatePath(path);
-  if (m_path) {
-    m_path->setText(normalized);
+bool CalvisionConfTab::writeInternalTemplate(const QString &contents) {
+  QSaveFile file(templatePath());
+  if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+    setStatus("Could not create internal runtime configuration: " +
+              file.errorString());
+    return false;
   }
-  loadTemplate();
-  saveSettings();
+  const QByteArray encoded = contents.toUtf8();
+  if (file.write(encoded) != encoded.size() || !file.commit()) {
+    setStatus("Could not save internal runtime configuration: " +
+              file.errorString());
+    return false;
+  }
+  return true;
+}
+
+bool CalvisionConfTab::writeLastConfiguration(const QString &contents) {
+  const QString path = lastRuntimeConfigurationPath();
+  QSaveFile file(path);
+  if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+    setStatus("Could not create saved Conf-tab settings file " + path +
+              ": " + file.errorString());
+    return false;
+  }
+  const QByteArray encoded = contents.toUtf8();
+  if (file.write(encoded) != encoded.size() || !file.commit()) {
+    setStatus("Could not save Conf-tab settings file " + path +
+              ": " + file.errorString());
+    return false;
+  }
+  return true;
 }
 
 bool CalvisionConfTab::loadTemplate() {
@@ -277,7 +531,7 @@ bool CalvisionConfTab::loadTemplate() {
     clearForm();
     m_loading = false;
     m_dirty = false;
-    setStatus("Could not read template: " + path);
+    setStatus("Could not read the GUI's internal runtime configuration.");
     return false;
   }
 
@@ -347,9 +601,8 @@ bool CalvisionConfTab::loadTemplate() {
   m_dirty = false;
   setStatus("Loaded " + QString::number(entry_count) +
             " active config values as " + QString::number(m_entries.size()) +
-            " editable global fields; " + QString::number(hidden_count) +
-            " device/generated fields are preserved but hidden. Source: " +
-            QFileInfo(path).absoluteFilePath());
+            " editable GUI settings; " + QString::number(hidden_count) +
+            " generated or dedicated-tab fields are preserved but hidden.");
   return true;
 }
 
@@ -361,15 +614,8 @@ bool CalvisionConfTab::saveTemplate() {
     return false;
   }
 
-  const QString path = templatePath();
-  QFile file(path);
-  if (!file.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
-    QMessageBox::warning(this, "Conf",
-                         "Could not write config template: " + path);
-    return false;
-  }
-
-  QTextStream out(&file);
+  QString contents;
+  QTextStream out(&contents, QIODevice::WriteOnly);
   QString last_section;
   bool wrote_any = false;
   for (const ConfigRecord &record : m_records) {
@@ -403,10 +649,21 @@ bool CalvisionConfTab::saveTemplate() {
     out << record.key << " = " << entry.value->text().trimmed() << "\n";
     wrote_any = true;
   }
+  out.flush();
+  if (!writeInternalTemplate(contents)) {
+    QMessageBox::warning(this, "Conf",
+                         "Could not save the internal runtime configuration.");
+    return false;
+  }
+  if (!writeLastConfiguration(contents)) {
+    QMessageBox::warning(this, "Conf",
+                         "Could not save ./codaq_last.conf.");
+    return false;
+  }
+  clearLegacyRuntimeConfiguration();
   m_dirty = false;
-  setStatus("Saved clean template without comments: " +
-            QFileInfo(path).absoluteFilePath());
-  saveSettings();
+  setStatus("Saved Conf-tab settings to " + lastRuntimeConfigurationPath() +
+            ".");
   return true;
 }
 
@@ -459,10 +716,10 @@ void CalvisionConfTab::buildForm() {
     const QString family = deviceFamily(record.section);
     const QString key = sharedKey(family, record.key);
     auto candidate = candidates.find(key);
-    const bool use_shared =
-        candidate != candidates.end() &&
-        candidate->second.same_value &&
-        candidate->second.records.size() > 1;
+    // Every non-generated producer control is family-wide.  Show one field
+    // even when the backing template currently contains only one board, and
+    // normalize stale per-board differences on the next save.
+    const bool use_shared = candidate != candidates.end() && !family.isEmpty();
     if (use_shared) {
       auto entry = shared_entries.find(key);
       if (entry == shared_entries.end()) {
@@ -470,8 +727,14 @@ void CalvisionConfTab::buildForm() {
         const QString applies =
             "Applies to: " + candidate->second.sections.join(", ");
         tooltip = tooltip.isEmpty() ? applies : tooltip + "\n\n" + applies;
+        if (!candidate->second.same_value) {
+          tooltip += "\n\nExisting board values differ. Saving this field "
+                     "will apply the displayed value to every board.";
+        }
         const int entry_index = addConfigEntry(
-            candidate->second.family + " (shared)",
+            candidate->second.family == "Producer.my_drs*"
+                ? "DRS producer settings (shared)"
+                : "FERS producer settings (shared)",
             candidate->second.key,
             candidate->second.value,
             tooltip,
@@ -520,12 +783,42 @@ int CalvisionConfTab::addConfigEntry(const QString &display_section,
   }
   QWidget *parent = form->parentWidget() ? form->parentWidget() : m_scroll;
 
-  auto label = new QLabel(key + " =", parent);
+  const bool is_stop_drain =
+      display_section == "RunControl" &&
+      key == "EUDAQ_CTRL_PRODUCER_STOP_DRAIN_MS";
+  const bool is_drs_poll = key == "DRS_DURATION_BUSY_MS";
+  const bool is_fers_poll = key == "EX0_DURATION_BUSY_MS";
+  QString display_key = key;
+  if (is_stop_drain) {
+    display_key = "DRS stop drain delay (ms)";
+  } else if (is_drs_poll) {
+    display_key = "DRS readout polling interval (ms)";
+  } else if (is_fers_poll) {
+    display_key = "FERS readout polling interval (ms)";
+  }
+  auto label = new QLabel(display_key + " =", parent);
   auto edit = new QLineEdit(value, parent);
   edit->setMinimumWidth(360);
-  if (!tooltip.trimmed().isEmpty()) {
-    label->setToolTip(tooltip);
-    edit->setToolTip(tooltip);
+  if (is_stop_drain || is_drs_poll || is_fers_poll) {
+    edit->setValidator(new QIntValidator(0, 600000, edit));
+  }
+  QString effective_tooltip = tooltip;
+  if (is_drs_poll) {
+    const QString explanation =
+        "Minimum interval between DRS readout polls. This is software "
+        "polling, not digitizer dead time. Use 1 ms for normal acquisition; "
+        "large values can fill the digitizer buffer and lose triggers.";
+    effective_tooltip = effective_tooltip.isEmpty()
+        ? explanation : explanation + "\n\n" + effective_tooltip;
+  } else if (is_fers_poll) {
+    const QString explanation =
+        "Minimum interval between FERS producer readout polls.";
+    effective_tooltip = effective_tooltip.isEmpty()
+        ? explanation : explanation + "\n\n" + effective_tooltip;
+  }
+  if (!effective_tooltip.trimmed().isEmpty()) {
+    label->setToolTip(effective_tooltip);
+    edit->setToolTip(effective_tooltip);
   }
   form->addRow(label, edit);
   m_entries.push_back({display_section, key, edit, records});
@@ -538,13 +831,6 @@ int CalvisionConfTab::addConfigEntry(const QString &display_section,
     setStatus("Modified. Save before Init or click Save.");
   });
   return entry_index;
-}
-
-void CalvisionConfTab::saveSettings() const {
-  QSettings settings("Calvision", "coDAQ");
-  settings.beginGroup("euRun2/conf");
-  settings.setValue("templateConfigFile", templatePath());
-  settings.endGroup();
 }
 
 void CalvisionConfTab::setStatus(const QString &text) {

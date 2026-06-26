@@ -112,6 +112,8 @@ typedef struct {
     int InterruptNumEvents;
     int TestPattern;
     CAEN_DGTZ_EnaDis_t DesMode;
+    CAEN_DGTZ_AcqMode_t AcqMode;
+    int GpiStartOnEdge;
     //int TriggerEdge;
     CAEN_DGTZ_IOLevel_t FPIOtype;
     CAEN_DGTZ_TriggerMode_t ExtTriggerMode;

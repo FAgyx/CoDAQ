@@ -9,6 +9,7 @@
 #include <iostream>
 #include <ostream>
 #include <fstream>
+#include <algorithm>
 
 namespace eudaq {
   
@@ -51,6 +52,32 @@ namespace eudaq {
         }
       }
       return nullptr;
+    }
+
+    bool WaitForConnectionState(RunControl *run_control,
+                                ConnectionSPC connection,
+                                Status::State expected_state,
+                                std::chrono::seconds timeout,
+                                const std::string &phase) {
+      if (!run_control || !connection) {
+        return false;
+      }
+      const auto deadline = std::chrono::steady_clock::now() + timeout;
+      while (std::chrono::steady_clock::now() <= deadline) {
+        const auto status = run_control->GetConnectionStatus(connection);
+        if (status && status->GetState() == expected_state) {
+          return true;
+        }
+        if (status && status->GetState() == Status::STATE_ERROR) {
+          EUDAQ_ERROR(phase + " failed for " + connection->GetName()
+                      + ": connection entered ERROR state");
+          return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+      EUDAQ_ERROR("Timeout waiting for " + connection->GetName() + " to reach "
+                  + Status::State2String(expected_state) + " during " + phase);
+      return false;
     }
   }
   
@@ -244,19 +271,13 @@ namespace eudaq {
     }
     lk.unlock();
     
+    bool prerequisites_running = true;
     for(auto &conn :conn_to_run){
       if(conn->GetType() != "Producer" && conn->GetType() != "DataCollector"){
 	SendCommand("START", to_string(m_run_n), conn);
-	while(1){
-	  int n = 0;
-	  n++;
-	  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-	  auto st = GetConnectionStatus(conn);
-	  if(st && st->GetState() == Status::STATE_RUNNING)
-	    break;
-	  if(n>30)
-	    EUDAQ_ERROR("Timesout waiting running status");
-	}
+	prerequisites_running &= WaitForConnectionState(
+	  this, conn, Status::STATE_RUNNING, std::chrono::seconds(60),
+	  "run start");
       }
     }
 
@@ -264,16 +285,9 @@ namespace eudaq {
     for(auto &conn :conn_to_run){
       if(conn->GetType() == "DataCollector"){
 	SendCommand("START", to_string(m_run_n), conn);
-	while(1){
-	  int n = 0;
-	  n++;
-	  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-	  auto st = GetConnectionStatus(conn);
-	  if(st && st->GetState() == Status::STATE_RUNNING)
-	    break;
-	  if(n>30)
-	    EUDAQ_ERROR("Timesout waiting running status");
-	}
+	prerequisites_running &= WaitForConnectionState(
+	  this, conn, Status::STATE_RUNNING, std::chrono::seconds(60),
+	  "data collector start");
       }
     }
 
@@ -284,33 +298,25 @@ namespace eudaq {
     m_conf->SetSection("RunControl");
     producer_last_start = m_conf->Get("EUDAQ_CTRL_PRODUCER_LAST_START", producer_last_start);
     auto producers_last_start = SplitConnectionNames(producer_last_start);
+    std::vector<ConnectionSPC> producers_started_before_trigger;
     for(auto &conn :conn_to_run){
       if(conn->GetType() == "Producer" &&
 	 !HasConnectionName(producers_last_start, conn->GetName())){
 	SendCommand("START", to_string(m_run_n), conn);
+	producers_started_before_trigger.push_back(conn);
       }
     }
 
-    for(auto &conn :conn_to_run){
-      if(HasConnectionName(producers_last_start, conn->GetName())){
-	continue;
-      }
-      auto tp_timeout = std::chrono::steady_clock::now()
-	+ std::chrono::seconds(60);
-      while(1){
-	auto status = GetConnectionStatus(conn);
-	auto st = status ? status->GetState() : Status::STATE_UNINIT;
-	if(st == Status::STATE_CONF){
-	  if(std::chrono::steady_clock::now()>tp_timeout){
-	    EUDAQ_ERROR("Timesout waiting running status from "+ conn->GetName());
-	    break;
-	  }
-	  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-	  continue;
-	}else{
-	  break;
-	}
-      }
+    for(auto &conn : producers_started_before_trigger){
+      prerequisites_running &= WaitForConnectionState(
+	this, conn, Status::STATE_RUNNING, std::chrono::seconds(60),
+	"producer pre-trigger start");
+    }
+
+    if(!prerequisites_running){
+      EUDAQ_ERROR("Not starting last-start producer(s): one or more DRS/data "
+		  "collector prerequisites are not RUNNING");
+      return;
     }
     
     std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -320,21 +326,9 @@ namespace eudaq {
 	continue;
       }
       SendCommand("START", to_string(m_run_n), conn);
-      auto tp_timeout = std::chrono::steady_clock::now()
-	+ std::chrono::seconds(60);
-      while(1){
-	auto st = GetConnectionStatus(conn);
-	if(st && st->GetState() == Status::STATE_RUNNING)
-	  break;
-	if(st && st->GetState() != Status::STATE_CONF &&
-	   st->GetState() != Status::STATE_STOPPED)
-	  break;
-	if(std::chrono::steady_clock::now()>tp_timeout){
-	  EUDAQ_ERROR("Timesout waiting running status from "+ conn->GetName());
-	  break;
-	}
-	std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      }
+      WaitForConnectionState(this, conn, Status::STATE_RUNNING,
+			     std::chrono::seconds(60),
+			     "last-start producer start");
     }
   }
   
@@ -375,52 +369,47 @@ namespace eudaq {
     producer_first_stop = m_conf->Get("EUDAQ_CTRL_PRODUCER_FIRST_STOP", producer_first_stop);
     auto producers_first_stop = SplitConnectionNames(producer_first_stop);
 
+    bool stopped_first_producer = false;
     for(const auto &producer_name : producers_first_stop){
       auto conn = FindConnectionByName(conn_to_stop, producer_name);
       if (conn && conn->GetType() == "Producer"){
 	SendCommand("STOP", "", conn);
-
-	auto tp_timeout = std::chrono::steady_clock::now()
-	  + std::chrono::seconds(60);
-	while(1){
-	  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-	  auto status = GetConnectionStatus(conn);
-	  auto st = status ? status->GetState() : Status::STATE_UNINIT;
-	  if (st == Status::STATE_RUNNING) {
-	    if(std::chrono::steady_clock::now() > tp_timeout){
-	      EUDAQ_ERROR("Timesout waiting stopping status from "+ conn->GetName());
-	      break;
-	    }
-	    continue;
-	  }else break;
-	}// make sure the first producer has stopped
+	stopped_first_producer = true;
+	WaitForConnectionState(this, conn, Status::STATE_STOPPED,
+			       std::chrono::seconds(60),
+			       "first producer stop");
       }// find the first stop producer!
     }// loop to find the key producer.
 
-    
+    std::vector<ConnectionSPC> remaining_producers;
     for(auto &conn :conn_to_stop){
       if(conn->GetType() == "Producer" &&
 	 !HasConnectionName(producers_first_stop, conn->GetName())){
-    	SendCommand("STOP", "", conn);
+	remaining_producers.push_back(conn);
       }
     }
 
-    for(auto &conn :conn_to_stop)
-      if(conn->GetType() == "Producer" &&
-	 !HasConnectionName(producers_first_stop, conn->GetName())){
-	auto tp_timeout = std::chrono::steady_clock::now()
-	  + std::chrono::seconds(60);
-        while(1){
-          auto status = GetConnectionStatus(conn);
-          auto st = status ? status->GetState() : Status::STATE_UNINIT;
-          if (st != Status::STATE_RUNNING) break;
-          if(std::chrono::steady_clock::now() > tp_timeout){
-            EUDAQ_ERROR("Timesout waiting stopping status from "+ conn->GetName());
-            break;
-          }
-          std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
-      }
+    int producer_stop_drain_ms = 0;
+    m_conf->SetSection("RunControl");
+    producer_stop_drain_ms = m_conf->Get(
+      "EUDAQ_CTRL_PRODUCER_STOP_DRAIN_MS", producer_stop_drain_ms);
+    producer_stop_drain_ms = std::max(0, std::min(600000,
+						 producer_stop_drain_ms));
+    if(stopped_first_producer && !remaining_producers.empty() &&
+       producer_stop_drain_ms > 0){
+      EUDAQ_INFO("First-stop producer(s) stopped; draining remaining "
+		 "producer readout for " + std::to_string(producer_stop_drain_ms)
+		 + " ms before stop");
+      std::this_thread::sleep_for(
+	std::chrono::milliseconds(producer_stop_drain_ms));
+    }
+
+    for(auto &conn : remaining_producers)
+      SendCommand("STOP", "", conn);
+
+    for(auto &conn : remaining_producers)
+      WaitForConnectionState(this, conn, Status::STATE_STOPPED,
+			     std::chrono::seconds(60), "producer stop");
 
     for(auto &conn :conn_to_stop)
       if(conn->GetType() == "DataCollector")

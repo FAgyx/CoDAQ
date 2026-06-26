@@ -44,6 +44,8 @@ static void SetDefaultConfiguration(WaveDumpConfig_t *WDcfg) {
     WDcfg->TestPattern = 0;
 	WDcfg->DecimationFactor = 1;
     WDcfg->DesMode = 0;
+    WDcfg->AcqMode = CAEN_DGTZ_SW_CONTROLLED;
+    WDcfg->GpiStartOnEdge = 0;
 	WDcfg->FastTriggerMode = 0; 
     WDcfg->FastTriggerEnabled = 0; 
 	WDcfg->FPIOtype = 0;
@@ -291,6 +293,45 @@ int ParseConfigFile(FILE *f_ini, WaveDumpConfig_t *WDcfg)
         // Max. number of events for a block transfer (0 to 1023)
 		if (strstr(str, "MAX_NUM_EVENTS_BLT")!=NULL) {
 			read = fscanf(f_ini, "%d", &WDcfg->NumEvents);
+			continue;
+		}
+
+        // Acquisition start/stop control, bits[1:0] of register 0x8100.
+        // For DT5742, GPI_CONTROLLED is the front-panel GPI mode described
+        // in the manual as bits[1:0] = 01. CAEN's public enum names this
+        // value S_IN_CONTROLLED.
+        if (!strcmp(str, "ACQUISITION_MODE")) {
+			read = fscanf(f_ini, "%s", str1);
+            if (strcmp(str1, "SW_CONTROLLED")==0)
+                WDcfg->AcqMode = CAEN_DGTZ_SW_CONTROLLED;
+            else if (strcmp(str1, "GPI_CONTROLLED")==0 ||
+                     strcmp(str1, "S_IN_CONTROLLED")==0)
+                WDcfg->AcqMode = CAEN_DGTZ_S_IN_CONTROLLED;
+            else if (strcmp(str1, "FIRST_TRG_CONTROLLED")==0 ||
+                     strcmp(str1, "FIRST_TRIGGER_CONTROLLED")==0)
+                WDcfg->AcqMode = CAEN_DGTZ_FIRST_TRG_CONTROLLED;
+            else if (strcmp(str1, "LVDS_CONTROLLED")==0)
+                printf("%s: LVDS_CONTROLLED is VME-only and is not supported "
+                       "by this DT5742 Desktop/NIM coDAQ config\n", str);
+            else
+                printf("%s: invalid option\n", str);
+			continue;
+		}
+
+        // GPI-controlled acquisition sub-mode, bit[11] of register 0x8100.
+        // LEVEL: bit[11]=0, acquisition follows the GPI level while armed.
+        // EDGE:  bit[11]=1, acquisition starts on GPI rising edge and stops
+        //        only by software disarm. Requires ROC firmware support.
+        if (!strcmp(str, "GPI_START_MODE")) {
+			read = fscanf(f_ini, "%s", str1);
+            if (strcmp(str1, "LEVEL")==0 ||
+                strcmp(str1, "START_STOP_ON_LEVEL")==0)
+                WDcfg->GpiStartOnEdge = 0;
+            else if (strcmp(str1, "EDGE")==0 ||
+                     strcmp(str1, "START_ON_EDGE")==0)
+                WDcfg->GpiStartOnEdge = 1;
+            else
+                printf("%s: invalid option\n", str);
 			continue;
 		}
 

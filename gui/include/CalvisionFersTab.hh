@@ -41,6 +41,7 @@ public:
   void setHvSwitchCallback(std::function<void(int, bool)> callback);
   void setHvMonitorUpdateEnabled(bool enabled);
   void setHvControlsEnabled(bool enabled);
+  void setBoardCount(int count);
 
 private:
   static constexpr int kMaxBoards = 16;
@@ -104,6 +105,7 @@ private:
   QString defaultDefsPath() const;
   QString editorValue(QWidget *editor, const ParamDef &param,
                       bool override_value) const;
+  void syncValuesFromEditors();
   QString formatConfigLine(const QString &key,
                            const ParamDef &param,
                            const QString &value) const;

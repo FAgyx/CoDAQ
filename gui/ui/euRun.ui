@@ -112,13 +112,6 @@
          </property>
         </widget>
        </item>
-       <item row="3" column="2">
-        <widget class="QProgressBar" name="progressBar_scan">
-         <property name="value">
-          <number>24</number>
-         </property>
-        </widget>
-       </item>
        <item row="2" column="4">
         <widget class="QPushButton" name="btnStop">
          <property name="enabled">
@@ -132,14 +125,7 @@
          </property>
         </widget>
        </item>
-       <item row="5" column="4">
-        <widget class="QPushButton" name="btnStartScan">
-         <property name="text">
-          <string>Start Scan</string>
-         </property>
-        </widget>
-       </item>
-       <item row="6" column="0">
+       <item row="5" column="0">
         <widget class="QLabel" name="lblDataPath">
          <property name="text">
           <string>Data path:</string>
@@ -150,20 +136,6 @@
         <widget class="QLabel" name="lblConfig">
          <property name="text">
           <string>Config file: </string>
-         </property>
-        </widget>
-       </item>
-       <item row="5" column="2">
-        <widget class="QLineEdit" name="txtScanFile">
-         <property name="text">
-          <string>scan config file not set</string>
-         </property>
-        </widget>
-       </item>
-       <item row="5" column="0">
-        <widget class="QLabel" name="label">
-         <property name="text">
-          <string>ScanFile</string>
          </property>
         </widget>
        </item>
@@ -246,7 +218,33 @@
           <string>Reset all the DAQ clients</string>
          </property>
          <property name="text">
-          <string>Reset</string>
+         <string>Reset</string>
+         </property>
+       </widget>
+      </item>
+       <item row="3" column="2">
+        <widget class="QCheckBox" name="chkFersTriggerEnabled">
+         <property name="toolTip">
+          <string>Checked: FERS accepted triggers are enabled. Uncheck before Start to begin the run with the FERS trigger mask at zero; toggle during a run to enable or disable accepted triggers without stopping readout.</string>
+         </property>
+         <property name="text">
+          <string>FERS Trigger Enabled at Start</string>
+         </property>
+         <property name="checked">
+          <bool>true</bool>
+         </property>
+        </widget>
+       </item>
+       <item row="3" column="4">
+        <widget class="QCheckBox" name="chkFersT0T1OutDisableAtStop">
+         <property name="toolTip">
+          <string>Checked: when Stop is clicked, each FERS producer writes both T0-Out and T1-Out routing to ZERO before stopping hardware acquisition. The configured T0/T1 routing is restored automatically at the next Start.</string>
+         </property>
+         <property name="text">
+          <string>FERS T0/T1_out Disable at Stop</string>
+         </property>
+         <property name="checked">
+          <bool>true</bool>
          </property>
         </widget>
        </item>
@@ -270,14 +268,7 @@
          </property>
         </widget>
        </item>
-       <item row="5" column="3">
-        <widget class="QPushButton" name="btn_LoadScanFile">
-         <property name="text">
-          <string>Load</string>
-         </property>
-        </widget>
-       </item>
-       <item row="6" column="2">
+       <item row="5" column="2">
         <widget class="QLineEdit" name="txtDataPath">
          <property name="toolTip">
           <string>Base directory for per-run output folders</string>
@@ -291,35 +282,35 @@
          </property>
         </widget>
        </item>
-       <item row="6" column="3">
+       <item row="5" column="3">
         <widget class="QPushButton" name="btnLoadDataPath">
          <property name="text">
           <string>Browse</string>
          </property>
         </widget>
        </item>
-       <item row="7" column="0">
+       <item row="6" column="0">
         <widget class="QLabel" name="lblDrsPayloadMode">
          <property name="text">
           <string>DRS payload:</string>
          </property>
         </widget>
        </item>
-       <item row="7" column="2">
+       <item row="6" column="2">
         <widget class="QComboBox" name="comboDrsPayloadMode">
          <property name="toolTip">
           <string>Decoded stores corrected waveform samples; compact stores the original CAEN event bytes plus sync metadata.</string>
          </property>
         </widget>
        </item>
-       <item row="8" column="0">
+       <item row="7" column="0">
         <widget class="QLabel" name="lblEventBuildMode">
          <property name="text">
           <string>Event output:</string>
          </property>
         </widget>
        </item>
-       <item row="8" column="2">
+       <item row="7" column="2">
         <widget class="QComboBox" name="comboEventBuildMode">
          <property name="toolTip">
           <string>Built events are trigger-matched across producers. No event building writes each producer fragment independently while the monitor dump combines only the latest fragment from each producer.</string>

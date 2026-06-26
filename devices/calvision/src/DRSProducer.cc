@@ -1,5 +1,6 @@
 #include "eudaq/Producer.hh"
 #include "eudaq/FileNamer.hh"
+#include "eudaq/Utils.hh"
 #include "DRS_EUDAQ.h"
 #include "CAENDigitizer.h"
 #include "CAENComm.h"
@@ -185,6 +186,25 @@ std::string DrsLinkTypeName(int link_type) {
   }
 }
 
+std::string DrsAcquisitionModeName(CAEN_DGTZ_AcqMode_t mode) {
+  switch (mode) {
+    case CAEN_DGTZ_SW_CONTROLLED:
+      return "SW_CONTROLLED";
+    case CAEN_DGTZ_S_IN_CONTROLLED:
+      return "GPI_CONTROLLED";
+    case CAEN_DGTZ_FIRST_TRG_CONTROLLED:
+      return "FIRST_TRG_CONTROLLED";
+    case CAEN_DGTZ_LVDS_CONTROLLED:
+      return "LVDS_CONTROLLED";
+    default:
+      return std::to_string(static_cast<int>(mode));
+  }
+}
+
+std::string DrsGpiStartModeName(bool start_on_edge) {
+  return start_on_edge ? "EDGE" : "LEVEL";
+}
+
 }
 
 
@@ -249,6 +269,8 @@ private:
   int PID_DRS[16];
   int DRS_CORRECTION_FREQ[16];
   std::string DRS_CORRECTION_FILE[16];
+  uint32_t DRS_TR0_THRESHOLD_DAC[16] = {};
+  uint32_t DRS_TR0_DC_OFFSET_DAC[16] = {};
   std::string m_correction_table_dir_pattern;
 
   WaveDumpConfig_t   WDcfg;
@@ -266,9 +288,6 @@ private:
   char *buffer = NULL;
   double TTimeTag_calib = 58.59125; // 58.594 MHz from CAEN manual
 
-
-  // WC DRS config
-  int DRS_BASELINE_CORR = 1;
 
   std::map<int, std::deque<DecodedQueuedEvent>> m_conn_evque;
   std::map<int, CAEN_DGTZ_X742_EVENT_t> m_conn_ev;
@@ -599,13 +618,20 @@ void DRSProducer::DoInitialise(){
     NBoardsDRS = 1;
     vhandle[0] = handle;
 
-    EUDAQ_INFO("DRS: opened from config " + drs_conf_filename
+    const std::string drs_info =
+      "DRS: opened from config " + drs_conf_filename
       + " | link " + std::to_string(WDcfg.LinkNum)
       + " | model " + BoardInfo.ModelName
       + " SN " + std::to_string(BoardInfo.SerialNumber)
       + " | PCB Revision " + std::to_string(BoardInfo.PCB_Revision)
       + " | ROC FirmwareRel " + std::string(BoardInfo.ROC_FirmwareRel)
-      + " | AMX FirmwareRel " + std::string(BoardInfo.AMC_FirmwareRel));
+      + " | AMC FirmwareRel " + std::string(BoardInfo.AMC_FirmwareRel);
+    EUDAQ_INFO(drs_info);
+    SetStatusTag("DRS_BRD0_SERIAL", std::to_string(BoardInfo.SerialNumber));
+    SetStatusTag("DRS_BRD0_MODEL", BoardInfo.ModelName);
+    SetStatusTag("DRS_BRD0_ROC_FW_REV", BoardInfo.ROC_FirmwareRel);
+    SetStatusTag("DRS_BRD0_AMC_FW_REV", BoardInfo.AMC_FirmwareRel);
+    SetStatusTag("DRS_INFO", drs_info);
 
     PID_DRS[0] = BoardInfo.SerialNumber;
     m_conn_evque[0].clear();
@@ -652,12 +678,21 @@ void DRSProducer::DoInitialise(){
     	  if (ret) {
 	  	EUDAQ_THROW("DRS: CAEN_DGTZ_GetInfo failed on board"+std::string(ss[brd]));
 	  }else{
-	  	EUDAQ_INFO("DRS: opened at 0x"+std::string(ss[brd])+ "0000 is model "+BoardInfo.ModelName
-		+" SN "+std::to_string(BoardInfo.SerialNumber)
-		+" | PCB Revision "+std::to_string(BoardInfo.PCB_Revision)
-		+" | ROC FirmwareRel "+std::string(BoardInfo.ROC_FirmwareRel)
-		+" | AMX FirmwareRel "+std::string(BoardInfo.AMC_FirmwareRel)
-		);
+        const std::string drs_info =
+          "DRS: opened at 0x"+std::string(ss[brd])+ "0000 is model "+BoardInfo.ModelName
+        +" SN "+std::to_string(BoardInfo.SerialNumber)
+        +" | PCB Revision "+std::to_string(BoardInfo.PCB_Revision)
+        +" | ROC FirmwareRel "+std::string(BoardInfo.ROC_FirmwareRel)
+        +" | AMC FirmwareRel "+std::string(BoardInfo.AMC_FirmwareRel);
+        EUDAQ_INFO(drs_info);
+        const std::string prefix = "DRS_BRD" + std::to_string(brd) + "_";
+        SetStatusTag(prefix + "SERIAL", std::to_string(BoardInfo.SerialNumber));
+        SetStatusTag(prefix + "MODEL", BoardInfo.ModelName);
+        SetStatusTag(prefix + "ROC_FW_REV", BoardInfo.ROC_FirmwareRel);
+        SetStatusTag(prefix + "AMC_FW_REV", BoardInfo.AMC_FirmwareRel);
+        if (brd == 0) {
+          SetStatusTag("DRS_INFO", drs_info);
+        }
 		PID_DRS[brd]=BoardInfo.SerialNumber;
 	  }
 
@@ -696,7 +731,6 @@ void DRSProducer::DoConfigure(){
     m_flag_tg = true;
   }
 
-  DRS_BASELINE_CORR = conf->Get("DRS_BASELINE_CORR", 1);
   m_correction_table_dir_pattern =
     conf->Get("DRS_CORRECTION_TABLE_DIR",
               (std::filesystem::temp_directory_path() /
@@ -720,8 +754,128 @@ void DRSProducer::DoConfigure(){
   CAEN_DGTZ_TriggerPolarity_t Polarity;
   for( int brd = 0 ; brd<NBoardsDRS;brd++) {
 
+     DRS_TR0_THRESHOLD_DAC[brd] = WDcfg.FTThreshold[0];
+     DRS_TR0_DC_OFFSET_DAC[brd] = WDcfg.FTDCoffset[0];
+
      ret = CAEN_DGTZ_GetInfo(vhandle[brd], &BoardInfo);
+     if (ret != CAEN_DGTZ_Success) {
+        EUDAQ_THROW("DRS: Cannot read board info before programming local board "
+                    + std::to_string(brd) + " ret=" + std::to_string(ret));
+     }
+
+     // ParseConfigFile does not know the attached board form factor. WaveDump
+     // relies on GetMoreBoardInfo to set Nch/MaxGroupNumber; without it the
+     // X742 fast-trigger programming loop uses Nch == 0 and silently skips the
+     // TR0 DC-offset and threshold registers.
+     ret = GetMoreBoardInfo(vhandle[brd], BoardInfo, &WDcfg);
+     if (ret != CAEN_DGTZ_Success) {
+        EUDAQ_THROW("DRS: Cannot derive X742 channel layout for board "
+                    + std::to_string(BoardInfo.SerialNumber)
+                    + " ret=" + std::to_string(ret));
+     }
+
      ret = ProgramDigitizer(vhandle[brd], WDcfg, BoardInfo);
+     if (ret != CAEN_DGTZ_Success) {
+        EUDAQ_THROW("DRS: ProgramDigitizer failed on board "
+                    + std::to_string(BoardInfo.SerialNumber)
+                    + " ret=" + std::to_string(ret));
+     }
+
+     CAEN_DGTZ_AcqMode_t acq_mode_readback = CAEN_DGTZ_SW_CONTROLLED;
+     const int acq_mode_ret =
+       CAEN_DGTZ_GetAcquisitionMode(vhandle[brd], &acq_mode_readback);
+     const std::string configured_acq_mode =
+       DrsAcquisitionModeName(WDcfg.AcqMode);
+     const std::string readback_acq_mode =
+       DrsAcquisitionModeName(acq_mode_readback);
+     if (acq_mode_ret == CAEN_DGTZ_Success) {
+        const std::string message =
+          "DRS: acquisition mode readback board SN "
+          + std::to_string(BoardInfo.SerialNumber)
+          + " cfg=" + configured_acq_mode
+          + " hw=" + readback_acq_mode;
+        SetStatusTag("DRS_BOARD_" + std::to_string(drs_board_offset + brd)
+                     + "_ACQUISITION_MODE", readback_acq_mode);
+        if (acq_mode_readback != WDcfg.AcqMode) {
+          EUDAQ_WARN(message + " (MISMATCH)");
+        } else {
+          EUDAQ_INFO(message);
+        }
+     } else {
+        EUDAQ_WARN("DRS: acquisition mode readback failed on board SN "
+                   + std::to_string(BoardInfo.SerialNumber)
+                   + " ret=" + std::to_string(acq_mode_ret)
+                   + " cfg=" + configured_acq_mode);
+     }
+
+     uint32_t acq_control = 0;
+     const int acq_control_ret =
+       CAEN_DGTZ_ReadRegister(vhandle[brd],
+                              CAEN_DGTZ_ACQ_CONTROL_ADD,
+                              &acq_control);
+     if (acq_control_ret == CAEN_DGTZ_Success) {
+        const unsigned mode_bits = acq_control & 0x3u;
+        const bool start_on_edge = (acq_control & (1u << 11)) != 0;
+        const bool gpi_mode = mode_bits == 1u;
+        const std::string gpi_start =
+          gpi_mode ? DrsGpiStartModeName(start_on_edge) : "N/A";
+        const std::string board_tag =
+          "DRS_BOARD_" + std::to_string(drs_board_offset + brd);
+        SetStatusTag(board_tag + "_ACQ_CONTROL_REG",
+                     "0x" + eudaq::to_hex(acq_control, 8));
+        SetStatusTag(board_tag + "_GPI_START_MODE", gpi_start);
+        EUDAQ_INFO("DRS: acquisition control register board SN "
+                   + std::to_string(BoardInfo.SerialNumber)
+                   + " 0x8100=0x" + eudaq::to_hex(acq_control, 8)
+                   + " mode_bits=" + std::to_string(mode_bits)
+                   + " gpi_start=" + gpi_start);
+     } else {
+        EUDAQ_WARN("DRS: acquisition control register readback failed on "
+                   "board SN " + std::to_string(BoardInfo.SerialNumber)
+                   + " ret=" + std::to_string(acq_control_ret));
+     }
+
+     // Read the fast-trigger DACs back from the digitizer.  A successful
+     // ProgramDigitizer return alone does not prove that the requested TR0/TR1
+     // values reached the hardware, and this distinction is essential when a
+     // displayed trigger baseline does not move with DC_OFFSET.
+     for (int group = 0; group < (WDcfg.Nch / 8); ++group) {
+        uint32_t dc_offset_readback = 0;
+        uint32_t threshold_readback = 0;
+        const int dc_ret = CAEN_DGTZ_GetGroupFastTriggerDCOffset(
+          vhandle[brd], group, &dc_offset_readback);
+        const int threshold_ret = CAEN_DGTZ_GetGroupFastTriggerThreshold(
+          vhandle[brd], group, &threshold_readback);
+
+        if (dc_ret == CAEN_DGTZ_Success
+            && threshold_ret == CAEN_DGTZ_Success) {
+          if (group == 0) {
+            DRS_TR0_DC_OFFSET_DAC[brd] = dc_offset_readback;
+            DRS_TR0_THRESHOLD_DAC[brd] = threshold_readback;
+          }
+          const std::string message =
+            "DRS: fast-trigger readback board SN "
+            + std::to_string(BoardInfo.SerialNumber)
+            + " group " + std::to_string(group)
+            + " DC_OFFSET cfg=" + std::to_string(WDcfg.FTDCoffset[group])
+            + " hw=" + std::to_string(dc_offset_readback)
+            + " TRIGGER_THRESHOLD cfg="
+            + std::to_string(WDcfg.FTThreshold[group])
+            + " hw=" + std::to_string(threshold_readback);
+          if (dc_offset_readback != WDcfg.FTDCoffset[group]
+              || threshold_readback != WDcfg.FTThreshold[group]) {
+            EUDAQ_WARN(message + " (MISMATCH)");
+          } else {
+            EUDAQ_INFO(message);
+          }
+        } else {
+          EUDAQ_WARN("DRS: fast-trigger readback failed on board SN "
+                     + std::to_string(BoardInfo.SerialNumber)
+                     + " group " + std::to_string(group)
+                     + " DC ret=" + std::to_string(dc_ret)
+                     + " threshold ret=" + std::to_string(threshold_ret));
+        }
+     }
      //EUDAQ_INFO("DRS: # boards in Conf "+std::to_string(*Polarity)+ "  " +std::to_string(WDcfg.PulsePolarity[0]));
      EUDAQ_INFO("DRS: Trigger Polarity in conf. : "+std::to_string(WDcfg.PulsePolarity[0]));
 
@@ -740,7 +894,9 @@ void DRSProducer::DoConfigure(){
      
 
      if (ret) {
-    	EUDAQ_THROW("DRS: ProgramDigitizer failed on board"+std::to_string(BoardInfo.SerialNumber));
+	EUDAQ_THROW("DRS: GetTriggerPolarity failed on board "
+                    + std::to_string(BoardInfo.SerialNumber)
+                    + " ret=" + std::to_string(ret));
      }else{
         switch (Polarity) {
             case CAEN_DGTZ_TriggerOnRisingEdge:
@@ -780,11 +936,15 @@ void DRSProducer::DoConfigure(){
 
      // ProgramDigitizer applies the DRS-tab frequency, record length, and
      // post-trigger settings. Load calibration for that same frequency.
-     if (DRS_BASELINE_CORR==1) {
-        if ((ret = CAEN_DGTZ_LoadDRS4CorrectionData(vhandle[brd], WDcfg.DRS4Frequency)) != CAEN_DGTZ_Success)
-            EUDAQ_INFO("DRS: Cannot LoadDRS4CorrectionData on board "+std::to_string(brd));
-        if ((ret = CAEN_DGTZ_EnableDRS4Correction(vhandle[brd])) != CAEN_DGTZ_Success)
-           EUDAQ_INFO("DRS: Cannot EnableDRS4Correction on board "+std::to_string(brd));
+     ret = CAEN_DGTZ_LoadDRS4CorrectionData(vhandle[brd], WDcfg.DRS4Frequency);
+     if (ret != CAEN_DGTZ_Success) {
+        EUDAQ_THROW("DRS: Cannot load mandatory DRS4 correction data on board "
+                    + std::to_string(brd) + " ret=" + std::to_string(ret));
+     }
+     ret = CAEN_DGTZ_EnableDRS4Correction(vhandle[brd]);
+     if (ret != CAEN_DGTZ_Success) {
+        EUDAQ_THROW("DRS: Cannot enable mandatory DRS4 correction on board "
+                    + std::to_string(brd) + " ret=" + std::to_string(ret));
      }
 
      }
@@ -808,21 +968,28 @@ void DRSProducer::DoConfigure(){
 }
 //----------DOC-MARK-----BEG*RUN-----DOC-MARK----------
 void DRSProducer::WriteCorrectionTablesForRun() {
+  for (int brd = 0; brd < 16; ++brd) {
+    DRS_CORRECTION_FREQ[brd] = -1;
+    DRS_CORRECTION_FILE[brd].clear();
+  }
+
+  // Decoded events are corrected by the CAEN library before packing. Compact
+  // events retain the raw words and require the same tables in the monitor.
+  if (m_payload_mode != DrsPayloadMode::Compact) {
+    return;
+  }
+
   const std::string correction_table_dir =
     std::string(eudaq::FileNamer(m_correction_table_dir_pattern)
                   .Set('R', GetRunNumber()));
   const int correction_frequency = static_cast<int>(WDcfg.DRS4Frequency);
 
   for (int brd = 0; brd < NBoardsDRS; ++brd) {
-    DRS_CORRECTION_FREQ[brd] = -1;
-    DRS_CORRECTION_FILE[brd].clear();
-
     ret = CAEN_DGTZ_GetInfo(vhandle[brd], &BoardInfo);
     if (ret != CAEN_DGTZ_Success) {
-      EUDAQ_WARN("DRS: Cannot get board info before saving correction table "
-                 "for local board " + std::to_string(brd)
-                 + " ret=" + std::to_string(ret));
-      continue;
+      EUDAQ_THROW("DRS: Cannot get board info for mandatory compact correction "
+                  "table on local board " + std::to_string(brd)
+                  + " ret=" + std::to_string(ret));
     }
 
     CAEN_DGTZ_DRS4Correction_t correction_tables[MAX_X742_GROUP_SIZE] = {};
@@ -830,11 +997,10 @@ void DRSProducer::WriteCorrectionTablesForRun() {
                                         correction_frequency,
                                         correction_tables);
     if (ret != CAEN_DGTZ_Success) {
-      EUDAQ_WARN("DRS: Cannot GetCorrectionTables on board "
-                 + std::to_string(BoardInfo.SerialNumber)
-                 + " frequency=" + std::to_string(correction_frequency)
-                 + " ret=" + std::to_string(ret));
-      continue;
+      EUDAQ_THROW("DRS: Cannot read mandatory compact correction table on board "
+                  + std::to_string(BoardInfo.SerialNumber)
+                  + " frequency=" + std::to_string(correction_frequency)
+                  + " ret=" + std::to_string(ret));
     }
 
     const std::filesystem::path correction_path =
@@ -850,11 +1016,10 @@ void DRSProducer::WriteCorrectionTablesForRun() {
                                      static_cast<uint32_t>(correction_frequency),
                                      correction_tables,
                                      &write_error)) {
-      EUDAQ_WARN("DRS: failed to write correction table for board SN "
-                 + std::to_string(BoardInfo.SerialNumber)
-                 + " to " + correction_path.string()
-                 + ": " + write_error);
-      continue;
+      EUDAQ_THROW("DRS: Failed to write mandatory compact correction table for "
+                  "board SN " + std::to_string(BoardInfo.SerialNumber)
+                  + " to " + correction_path.string()
+                  + ": " + write_error);
     }
 
     DRS_CORRECTION_FREQ[brd] = correction_frequency;
@@ -1011,6 +1176,27 @@ void DRSProducer::RunLoop(){
     	    auto ev = eudaq::Event::MakeUnique("DRSProducer");
     	    ev->SetTag("Plane ID", std::to_string(m_plane_id));
 	    ev->SetTag("DRS_PAYLOAD_MODE", DrsPayloadModeName(m_payload_mode));
+	    for (int brd = 0; brd < NBoardsDRS; ++brd) {
+	      const std::string board_tag =
+		"DRS_BOARD_" + std::to_string(drs_board_offset + brd);
+	      ev->SetTag(board_tag + "_TR0_THRESHOLD_DAC",
+			 std::to_string(DRS_TR0_THRESHOLD_DAC[brd]));
+	      ev->SetTag(board_tag + "_TR0_DC_OFFSET_DAC",
+			 std::to_string(DRS_TR0_DC_OFFSET_DAC[brd]));
+	      for (int group = 0; group < (WDcfg.Nch / 8); ++group) {
+		for (int channel = 0; channel < 8; ++channel) {
+		  const int global_channel = group * 8 + channel;
+		  const int32_t channel_offset =
+		    WDcfg.DCoffsetGrpCh[group][channel] >= 0
+		      ? WDcfg.DCoffsetGrpCh[group][channel]
+		      : static_cast<int32_t>(WDcfg.DCoffset[group]);
+		  ev->SetTag(board_tag + "_CH_"
+			     + std::to_string(global_channel)
+			     + "_DC_OFFSET_DAC",
+			     std::to_string(channel_offset));
+		}
+	      }
+	    }
 
 	    if (m_payload_mode == DrsPayloadMode::Compact) {
             trigger_n = static_cast<uint32_t>(-1);

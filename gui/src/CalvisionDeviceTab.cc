@@ -19,6 +19,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QSettings>
+#include <QSpinBox>
 #include <QTableWidget>
 #include <QTextStream>
 #include <QThread>
@@ -61,7 +62,11 @@ constexpr int kDrsColLinkNum = 4;
 constexpr int kDrsColA4818Serial = 5;
 constexpr int kDrsColNode = 6;
 constexpr int kDrsColBoardOffset = 7;
-constexpr int kDrsColumnCount = 8;
+constexpr int kDrsColReadSerial = 8;
+constexpr int kDrsColReadModel = 9;
+constexpr int kDrsColReadRoc = 10;
+constexpr int kDrsColReadAmc = 11;
+constexpr int kDrsColumnCount = 12;
 
 QString configQuote(QString value) {
   value.replace("\\", "\\\\");
@@ -362,10 +367,6 @@ bool isGeneratedDeviceConfig(const QString &path) {
   const QFileInfo info(path);
   return info.fileName().startsWith("codaq_devices_") &&
          info.fileName().endsWith(".conf");
-}
-
-QString defaultTemplateConfigPath() {
-  return "config/daq.conf";
 }
 
 class ConfigTemplate {
@@ -805,7 +806,8 @@ void adjustGeneratedPlaneId(ConfigTemplate *config,
 
 CalvisionDeviceTab::CalvisionDeviceTab(QWidget *parent)
     : QWidget(parent),
-      m_enabled(nullptr),
+      m_stop_drain_ms(nullptr),
+      m_fers_t0_t1_out_disable_at_stop(true),
       m_fers_table(nullptr),
       m_drs_table(nullptr),
       m_status(nullptr),
@@ -822,16 +824,29 @@ void CalvisionDeviceTab::setupUi() {
   QVBoxLayout *layout = new QVBoxLayout(this);
 
   QLabel *intro = new QLabel(
-      "Define the active Calvision devices here. When enabled, Init writes a "
+      "Define the active Calvision devices here. Init writes a "
       "generated init/config pair, starts the selected producer processes, "
       "waits for them to connect, then sends the normal coDAQ INIT command.",
       this);
   intro->setWordWrap(true);
   layout->addWidget(intro);
 
-  m_enabled = new QCheckBox("Use this Devices tab on Init", this);
-  m_enabled->setChecked(true);
-  layout->addWidget(m_enabled);
+  auto stop_sequence = new QHBoxLayout();
+  stop_sequence->addWidget(
+      new QLabel("Stop sequence: FERS stop -> DRS drain", this));
+  m_stop_drain_ms = new QSpinBox(this);
+  m_stop_drain_ms->setRange(0, 600000);
+  m_stop_drain_ms->setValue(3000);
+  m_stop_drain_ms->setSuffix(" ms");
+  m_stop_drain_ms->setSingleStep(500);
+  m_stop_drain_ms->setToolTip(
+      "After every first-stop FERS producer reports STOPPED, keep the DRS "
+      "producers and DataCollector running for this drain interval. DRS "
+      "producers are stopped together after the interval.");
+  stop_sequence->addWidget(m_stop_drain_ms);
+  stop_sequence->addWidget(new QLabel("-> DRS stop", this));
+  stop_sequence->addStretch(1);
+  layout->addLayout(stop_sequence);
 
   QHBoxLayout *fers_buttons = new QHBoxLayout();
   fers_buttons->addWidget(new QLabel("FERS / Citiroc", this));
@@ -870,7 +885,8 @@ void CalvisionDeviceTab::setupUi() {
   m_drs_table->setColumnCount(kDrsColumnCount);
   m_drs_table->setHorizontalHeaderLabels(
       {"Enabled", "Producer", "Serial", "Link Type", "Link Num/PID",
-       "A4818 Serial", "Node", "Board Offset"});
+       "A4818 Serial", "Node", "Board Offset", "Read SN", "Model",
+       "ROC FW", "AMC FW"});
   if (auto item =
           m_drs_table->horizontalHeaderItem(kDrsColA4818Serial)) {
     item->setToolTip(
@@ -907,7 +923,8 @@ void CalvisionDeviceTab::setupUi() {
       saveSettings();
     }
   });
-  connect(m_enabled, &QCheckBox::toggled,
+  connect(m_stop_drain_ms,
+          static_cast<void (QSpinBox::*)(int)>(&QSpinBox::valueChanged),
           this, [this]() { saveSettings(); });
   connect(m_fers_table, &QTableWidget::itemChanged,
           this, [this]() { saveSettings(); });
@@ -1032,6 +1049,10 @@ void CalvisionDeviceTab::resizeDrsRows(int rows) {
     if (!m_drs_table->item(row, kDrsColBoardOffset)) {
       setTableText(m_drs_table, row, kDrsColBoardOffset, QString::number(row));
     }
+    setReadOnlyTableText(m_drs_table, row, kDrsColReadSerial, "");
+    setReadOnlyTableText(m_drs_table, row, kDrsColReadModel, "");
+    setReadOnlyTableText(m_drs_table, row, kDrsColReadRoc, "");
+    setReadOnlyTableText(m_drs_table, row, kDrsColReadAmc, "");
     updateDrsLinkInputs(m_drs_table, row);
   }
   m_loading_settings = old_loading;
@@ -1041,7 +1062,11 @@ void CalvisionDeviceTab::loadSettings() {
   m_loading_settings = true;
   QSettings settings("Calvision", "coDAQ");
   settings.beginGroup("euRun2/devices");
-  m_enabled->setChecked(settings.value("enabled", true).toBool());
+  m_stop_drain_ms->setValue(
+      settings.value("producerStopDrainMs", 3000).toInt());
+  m_fers_t0_t1_out_disable_at_stop =
+      settings.value("fersT0T1OutDisableAtStop",
+                     settings.value("zeroT0OutOnStop", true)).toBool();
   const int legacy_fers_count =
       settings.value("fersCount", kDefaultFersRows).toInt();
   const int legacy_drs_count =
@@ -1119,7 +1144,10 @@ void CalvisionDeviceTab::saveSettings() const {
   }
   QSettings settings("Calvision", "coDAQ");
   settings.beginGroup("euRun2/devices");
-  settings.setValue("enabled", m_enabled->isChecked());
+  settings.remove("enabled");
+  settings.setValue("producerStopDrainMs", m_stop_drain_ms->value());
+  settings.setValue("fersT0T1OutDisableAtStop",
+                    m_fers_t0_t1_out_disable_at_stop);
   settings.setValue("fersRows", m_fers_table->rowCount());
   settings.setValue("drsRows", m_drs_table->rowCount());
   settings.setValue("fersCount", enabledFersCount());
@@ -1184,6 +1212,34 @@ int CalvisionDeviceTab::enabledDrsCount() const {
     }
   }
   return count;
+}
+
+int CalvisionDeviceTab::configuredFersBoardColumns() const {
+  int columns = 0;
+  for (int row = 0; row < m_fers_table->rowCount(); ++row) {
+    if (fersRowEnabled(row)) {
+      columns = row + 1;
+    }
+  }
+  return std::max(1, columns);
+}
+
+int CalvisionDeviceTab::configuredDrsBoardColumns() const {
+  int columns = 0;
+  for (int row = 0; row < m_drs_table->rowCount(); ++row) {
+    if (drsRowEnabled(row)) {
+      columns = row + 1;
+    }
+  }
+  return std::max(1, columns);
+}
+
+void CalvisionDeviceTab::setFersT0T1OutDisableAtStop(bool enabled) {
+  m_fers_t0_t1_out_disable_at_stop = enabled;
+}
+
+bool CalvisionDeviceTab::fersT0T1OutDisableAtStop() const {
+  return m_fers_t0_t1_out_disable_at_stop;
 }
 
 QStringList CalvisionDeviceTab::configuredProducerNames() const {
@@ -1364,11 +1420,12 @@ bool CalvisionDeviceTab::writeGeneratedFiles(const QString &conf_template_path,
   for (int i = fers_names.size() - 1; i >= 0; --i) {
     first_stop_names << fers_names.at(i);
   }
-  first_stop_names << drs_names;
   conf_template.setValue("RunControl", "EUDAQ_CTRL_PRODUCER_LAST_START",
                          fers_names.join(","));
   conf_template.setValue("RunControl", "EUDAQ_CTRL_PRODUCER_FIRST_STOP",
                          first_stop_names.join(","));
+  conf_template.setValue("RunControl", "EUDAQ_CTRL_PRODUCER_STOP_DRAIN_MS",
+                         QString::number(m_stop_drain_ms->value()));
   conf_template.setValue("RunControl", "ADDITIONAL_DISPLAY_NUMBERS",
                          configQuote(additional_displays.join(",")));
 
@@ -1381,7 +1438,7 @@ bool CalvisionDeviceTab::writeGeneratedFiles(const QString &conf_template_path,
 
   for (int row : drs_rows) {
     const QString name = QString("my_drs%1").arg(row);
-    const QString section = "Producer." + name;
+	    const QString section = "Producer." + name;
     const EnsureResult ensured =
         ensureProducerSection(&conf_template, "my_drs", row);
     if (ensured.created) {
@@ -1427,6 +1484,13 @@ bool CalvisionDeviceTab::writeGeneratedFiles(const QString &conf_template_path,
                              configQuote(mapped_path));
     }
     conf_template.setValue(section, "FERS_RO_MODE", QString::number(ro_mode));
+    conf_template.setValue(section, "FERS_TRIGGER_ENABLED_AT_START", "1");
+    const QString disable_outputs_at_stop =
+        m_fers_t0_t1_out_disable_at_stop ? "1" : "0";
+    conf_template.setValue(section, "FERS_DISABLE_T0_ON_STOP",
+                           disable_outputs_at_stop);
+    conf_template.setValue(section, "FERS_DISABLE_T1_ON_STOP",
+                           disable_outputs_at_stop);
   }
 
   if (!conf_template.save(cfg_path)) {
@@ -1460,6 +1524,26 @@ void CalvisionDeviceTab::updateFersReadbacks(
                          readback.fpga_fw, tooltip);
     setReadOnlyTableText(m_fers_table, row, kFersColReadUc,
                          readback.uc_fw, tooltip);
+  }
+  m_loading_settings = old_loading;
+}
+
+void CalvisionDeviceTab::updateDrsReadbacks(
+    const QMap<QString, DrsReadback> &readbacks) {
+  const bool old_loading = m_loading_settings;
+  m_loading_settings = true;
+  for (int row = 0; row < m_drs_table->rowCount(); ++row) {
+    const QString producer = tableText(m_drs_table, row, kDrsColProducer);
+    const DrsReadback readback = readbacks.value(producer);
+    const QString tooltip = readback.summary;
+    setReadOnlyTableText(m_drs_table, row, kDrsColReadSerial,
+                         readback.serial, tooltip);
+    setReadOnlyTableText(m_drs_table, row, kDrsColReadModel,
+                         readback.model, tooltip);
+    setReadOnlyTableText(m_drs_table, row, kDrsColReadRoc,
+                         readback.roc_fw, tooltip);
+    setReadOnlyTableText(m_drs_table, row, kDrsColReadAmc,
+                         readback.amc_fw, tooltip);
   }
   m_loading_settings = old_loading;
 }
@@ -1636,27 +1720,18 @@ bool CalvisionDeviceTab::prepareForInit(eudaq::RunControl *rc,
                                         const QString &conf_template_override,
                                         const QString &fers_config_override,
                                         const QString &drs_config_override) {
-  if (!m_enabled || !m_enabled->isChecked()) {
-    return true;
-  }
   saveSettings();
 
   QString conf_template =
       conf_template_override.trimmed().isEmpty()
           ? (conf_file ? conf_file->text().trimmed() : QString())
           : conf_template_override.trimmed();
-  QSettings settings("Calvision", "coDAQ");
-  settings.beginGroup("euRun2/devices");
-  if (!conf_template.isEmpty() && !isGeneratedDeviceConfig(conf_template)) {
-    settings.setValue("templateConfigFile", conf_template);
-  } else {
-    conf_template =
-        settings.value("templateConfigFile",
-                       defaultTemplateConfigPath()).toString();
-  }
-  settings.endGroup();
-  if (conf_template.isEmpty()) {
-    conf_template = defaultTemplateConfigPath();
+  if (conf_template.isEmpty() || isGeneratedDeviceConfig(conf_template) ||
+      !QFileInfo::exists(conf_template)) {
+    QMessageBox::warning(
+        this, "Devices",
+        "The Conf tab did not provide its internal runtime configuration.");
+    return false;
   }
 
   QString generated_ini;
@@ -1686,27 +1761,18 @@ bool CalvisionDeviceTab::prepareForConfig(
     const QString &conf_template_override,
     const QString &fers_config_override,
     const QString &drs_config_override) {
-  if (!m_enabled || !m_enabled->isChecked()) {
-    return true;
-  }
   saveSettings();
 
   QString conf_template =
       conf_template_override.trimmed().isEmpty()
           ? (conf_file ? conf_file->text().trimmed() : QString())
           : conf_template_override.trimmed();
-  QSettings settings("Calvision", "coDAQ");
-  settings.beginGroup("euRun2/devices");
-  if (!conf_template.isEmpty() && !isGeneratedDeviceConfig(conf_template)) {
-    settings.setValue("templateConfigFile", conf_template);
-  } else {
-    conf_template =
-        settings.value("templateConfigFile",
-                       defaultTemplateConfigPath()).toString();
-  }
-  settings.endGroup();
-  if (conf_template.isEmpty()) {
-    conf_template = defaultTemplateConfigPath();
+  if (conf_template.isEmpty() || isGeneratedDeviceConfig(conf_template) ||
+      !QFileInfo::exists(conf_template)) {
+    QMessageBox::warning(
+        this, "Devices",
+        "The Conf tab did not provide its internal runtime configuration.");
+    return false;
   }
 
   QString generated_ini;

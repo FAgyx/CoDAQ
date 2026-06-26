@@ -3,6 +3,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QApplication>
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
@@ -30,13 +31,94 @@
 
 namespace {
 constexpr const char *kDefaultConfigPath =
-    "config/fers/Janus_Config.txt";
+    "fers/Janus_Config.txt";
 
 constexpr const char *kLastFersConfigPath =
-    "config/fers/config_last.txt";
+    "fers/config_last.txt";
 
 constexpr const char *kDefaultJanusDefsPath =
-    "config/fers/param_defs.txt";
+    "fers/param_defs.txt";
+
+QString cleanEnvPath(const char *name) {
+  return QString::fromLocal8Bit(qgetenv(name)).trimmed();
+}
+
+QString existingAbsoluteDir(const QString &path) {
+  if (path.trimmed().isEmpty()) {
+    return QString();
+  }
+  QFileInfo info(path);
+  if (!info.exists() || !info.isDir()) {
+    return QString();
+  }
+  const QString canonical = info.canonicalFilePath();
+  return canonical.isEmpty() ? info.absoluteFilePath() : canonical;
+}
+
+bool looksLikeCodaqConfigDir(const QString &path) {
+  return QFileInfo(QDir(path).filePath("fers/param_defs.txt")).exists();
+}
+
+QString codaqConfigDir() {
+  const QString env_config = existingAbsoluteDir(cleanEnvPath("CODAQ_CONFIG_DIR"));
+  if (!env_config.isEmpty() && looksLikeCodaqConfigDir(env_config)) {
+    return env_config;
+  }
+
+  const QString env_root = existingAbsoluteDir(cleanEnvPath("CODAQ_ROOT"));
+  if (!env_root.isEmpty()) {
+    const QString config = QDir(env_root).absoluteFilePath("config");
+    if (looksLikeCodaqConfigDir(config)) {
+      return existingAbsoluteDir(config);
+    }
+  }
+
+  const QString cwd_config = QDir::current().absoluteFilePath("config");
+  if (looksLikeCodaqConfigDir(cwd_config)) {
+    return existingAbsoluteDir(cwd_config);
+  }
+
+  const QString app_dir = QCoreApplication::applicationDirPath();
+  const QStringList candidates = {
+      QDir(app_dir).absoluteFilePath("../../../config"),
+      QDir(app_dir).absoluteFilePath("../../config"),
+      QDir(app_dir).absoluteFilePath("../share/codaq/config"),
+      QDir(app_dir).absoluteFilePath("../config")
+  };
+  for (const QString &candidate : candidates) {
+    if (looksLikeCodaqConfigDir(candidate)) {
+      return existingAbsoluteDir(candidate);
+    }
+  }
+
+  return QDir(cwd_config).absolutePath();
+}
+
+QString codaqConfigFile(const QString &relative_path) {
+  return QDir(codaqConfigDir()).absoluteFilePath(relative_path);
+}
+
+QString normalizeCodaqConfigPath(const QString &path,
+                                 const QString &default_relative_path) {
+  const QString trimmed = path.trimmed();
+  if (trimmed.isEmpty()) {
+    return codaqConfigFile(default_relative_path);
+  }
+
+  QFileInfo as_given(trimmed);
+  if (as_given.isAbsolute()) {
+    return as_given.absoluteFilePath();
+  }
+  if (as_given.exists()) {
+    return as_given.absoluteFilePath();
+  }
+
+  QString relative = QDir::fromNativeSeparators(trimmed);
+  if (relative.startsWith("config/")) {
+    relative = relative.mid(QStringLiteral("config/").size());
+  }
+  return codaqConfigFile(relative);
+}
 
 QString trimCommentPrefix(QString line) {
   line = line.trimmed();
@@ -291,6 +373,16 @@ QString editorTooltipForValue(const QString &param_name,
                               const QString &base_tooltip,
                               const QString &value) {
   Q_UNUSED(value);
+  if (param_name == "T0_Out") {
+    const QString trigger_tooltip =
+        "For driving DRS TR0 with one pulse per accepted FERS acquisition, "
+        "use BUNCHTRG rather than T0-IN. T0-IN is a raw pass-through and can "
+        "continue toggling outside a FERS run. coDAQ gates T0-OUT to ZERO "
+        "after the FERS hardware stop and restores this configured selection "
+        "before the next start.";
+    return base_tooltip.isEmpty() ? trigger_tooltip
+                                  : base_tooltip + "\n\n" + trigger_tooltip;
+  }
   if (param_name != "StartRunMode") {
     return base_tooltip;
   }
@@ -344,6 +436,13 @@ bool isAcqModeCommonParam(const QString &name) {
          name == "PtrgPeriod" ||
          name == "T0_Out" ||
          name == "T1_Out";
+}
+
+bool shouldSaveImmediately(const QString &name) {
+  // T0/T1 routing changes are physical trigger-path changes.  Persist them
+  // immediately so restarting coDAQ with run.sh/pkill cannot lose the last
+  // selected output route.
+  return name == "T0_Out" || name == "T1_Out";
 }
 
 QStringList acqModeSpecificParamNames(const QString &mode) {
@@ -518,8 +617,11 @@ void CalvisionFersTab::setupUi() {
             if (m_loading) {
               return;
             }
+            const bool was_loading = m_loading;
+            m_loading = true;
             clearForm();
             buildForm();
+            m_loading = was_loading;
             saveSettings();
           });
 }
@@ -562,25 +664,23 @@ void CalvisionFersTab::loadSettings() {
 }
 
 QString CalvisionFersTab::defaultConfigPath() const {
-  return kDefaultConfigPath;
+  return codaqConfigFile(kDefaultConfigPath);
 }
 
 QString CalvisionFersTab::lastConfigPath() const {
-  return kLastFersConfigPath;
+  return codaqConfigFile(kLastFersConfigPath);
 }
 
 QString CalvisionFersTab::defaultDefsPath() const {
-  return kDefaultJanusDefsPath;
+  return codaqConfigFile(kDefaultJanusDefsPath);
 }
 
 QString CalvisionFersTab::normalizedConfigPath(const QString &path) const {
-  const QString trimmed = path.trimmed();
-  return trimmed.isEmpty() ? defaultConfigPath() : trimmed;
+  return normalizeCodaqConfigPath(path, kDefaultConfigPath);
 }
 
 QString CalvisionFersTab::normalizedDefsPath(const QString &path) const {
-  const QString trimmed = path.trimmed();
-  return trimmed.isEmpty() ? defaultDefsPath() : trimmed;
+  return normalizeCodaqConfigPath(path, kDefaultJanusDefsPath);
 }
 
 QString CalvisionFersTab::configPath() const {
@@ -604,16 +704,19 @@ void CalvisionFersTab::setConfigPath(const QString &path) {
 }
 
 bool CalvisionFersTab::reloadAll() {
+  const bool was_loading = m_loading;
   m_loading = true;
   clearForm();
-  m_loading = false;
 
   if (!loadParamDefinitions()) {
+    m_loading = was_loading;
     m_dirty = false;
     return false;
   }
   const bool ok = loadConfig();
   buildForm();
+  m_loading = was_loading;
+  m_rebuild_pending = false;
   m_dirty = false;
   return ok;
 }
@@ -1400,7 +1503,9 @@ QWidget *CalvisionFersTab::makeEditor(QWidget *parent,
   } else if (!param.options.isEmpty()) {
     auto combo = new QComboBox(parent);
     makeClickOnlyControl(combo);
-    combo->setEditable(param.name != "AcquisitionMode");
+    combo->setEditable(param.name != "AcquisitionMode" &&
+                       param.name != "T0_Out" &&
+                       param.name != "T1_Out");
     if (override_value) {
       combo->addItem("");
     }
@@ -1478,6 +1583,69 @@ QString CalvisionFersTab::editorValue(QWidget *editor,
   return QString();
 }
 
+void CalvisionFersTab::syncValuesFromEditors() {
+  auto sync_value = [this](const ParamDef &param,
+                           int board,
+                           int channel,
+                           bool override_value,
+                           QString *stored_value) {
+    if (!stored_value) {
+      return;
+    }
+    const auto editors_it =
+        m_param_editors.find(paramEditorKey(param.name, board, channel));
+    if (editors_it == m_param_editors.end()) {
+      return;
+    }
+
+    QWidget *selected = nullptr;
+    for (QWidget *editor : editors_it->second) {
+      if (!editor) {
+        continue;
+      }
+      if (!selected) {
+        selected = editor;
+      }
+      if (editor->isVisibleTo(this)) {
+        selected = editor;
+        break;
+      }
+    }
+    if (selected) {
+      *stored_value = editorValue(selected, param, override_value);
+    }
+  };
+
+  for (const ParamDef &param : m_params) {
+    if (param.isSeparator() || param.isMonitor() || param.name == "Open") {
+      continue;
+    }
+    auto state_it = m_values.find(param.name);
+    if (state_it == m_values.end()) {
+      continue;
+    }
+    ParamState &state = state_it->second;
+    if (param.isGlobal()) {
+      sync_value(param, -1, -1, false, &state.default_value);
+      continue;
+    }
+    if (param.isBoard()) {
+      for (int board = 0; board < kMaxBoards; ++board) {
+        sync_value(param, board, -1, true, &state.board_values[board]);
+      }
+      continue;
+    }
+    if (param.isChannel()) {
+      for (int board = 0; board < kMaxBoards; ++board) {
+        for (int channel = 0; channel < kMaxChannels; ++channel) {
+          sync_value(param, board, channel, true,
+                     &state.channel_values[board][channel]);
+        }
+      }
+    }
+  }
+}
+
 QString CalvisionFersTab::normalizedValueForWrite(const ParamDef &param,
                                                   const QString &value) const {
   QString out = value.trimmed();
@@ -1509,6 +1677,10 @@ bool CalvisionFersTab::saveConfig() {
   if (m_auto_save_timer) {
     m_auto_save_timer->stop();
   }
+  // The controls are the user's source of truth. Re-read them before saving
+  // so a missed or delayed Qt change signal cannot leave the generated Janus
+  // file one selection behind the value displayed in the GUI.
+  syncValuesFromEditors();
   if (m_params.empty() || m_values.empty()) {
     QMessageBox::warning(this, "FERS",
                          "No Janus parameter definitions are loaded; "
@@ -1838,6 +2010,12 @@ void CalvisionFersTab::setHvControlsEnabled(bool enabled) {
   }
 }
 
+void CalvisionFersTab::setBoardCount(int count) {
+  if (m_board_count) {
+    m_board_count->setValue(std::max(1, std::min(kMaxBoards, count)));
+  }
+}
+
 void CalvisionFersTab::updateVnomLabels() {
   for (auto &entry : m_channel_monitor_labels) {
     const QStringList parts = entry.first.split(':');
@@ -1974,8 +2152,11 @@ void CalvisionFersTab::setParamValue(const QString &name,
     }
     QTimer::singleShot(75, this, [this, current_tab]() {
       m_rebuild_pending = false;
+      const bool was_loading = m_loading;
+      m_loading = true;
       clearForm();
       buildForm();
+      m_loading = was_loading;
       if (!m_tabs) {
         return;
       }
@@ -2000,6 +2181,9 @@ void CalvisionFersTab::setParamValue(const QString &name,
     });
   }
   markDirty();
+  if (shouldSaveImmediately(name)) {
+    saveConfig();
+  }
 }
 
 void CalvisionFersTab::markDirty() {

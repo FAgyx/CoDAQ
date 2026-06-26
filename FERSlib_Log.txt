@@ -1,25 +1,19 @@
-FERSlib Log created on Fri Jun 19 19:02:58 2026 UTC
-[00h:00m:00s:000ms][INFO] Opening Device with path usb:22687
-[00h:00m:00s:006ms][INFO][BRD 00] Data receiver thread is started
-[00h:00m:01s:035ms][WARNING] Inconsistent NumCh read from board 0(PID=22687): NumCh Read=12849, library forces NumCh to 64
-[00h:00m:01s:152ms][INFO][BRD 00] Connected board with index 0: Type=DT5202, Code=5202, PID=22687, Ch=64, FW_Rev=A1230708
-[00h:00m:01s:153ms][INFO][BRD 00] Init Readout. Tot Alloc. size = 0.28 MB
-[00h:00m:03s:925ms][WARNING][PARSER] WARNING: EnableListZeroSuppr: unkown parameter
-[00h:00m:03s:925ms][WARNING][PARSER] WARNING: EHistoNbin: unkown parameter
-[00h:00m:03s:925ms][WARNING][PARSER] WARNING: ToAHistoNbin: unkown parameter
-[00h:00m:03s:925ms][WARNING][PARSER] WARNING: ToARebin: unkown parameter
-[00h:00m:03s:925ms][WARNING][PARSER] WARNING: ToAHistoMin: unkown parameter
-[00h:00m:03s:925ms][WARNING][PARSER] WARNING: MCSHistoNbin: unkown parameter
-[00h:00m:50s:695ms][WARNING][PARSER] WARNING: EnableListZeroSuppr: unkown parameter
-[00h:00m:50s:696ms][WARNING][PARSER] WARNING: EHistoNbin: unkown parameter
-[00h:00m:50s:696ms][WARNING][PARSER] WARNING: ToAHistoNbin: unkown parameter
-[00h:00m:50s:696ms][WARNING][PARSER] WARNING: ToARebin: unkown parameter
-[00h:00m:50s:696ms][WARNING][PARSER] WARNING: ToAHistoMin: unkown parameter
-[00h:00m:50s:696ms][WARNING][PARSER] WARNING: MCSHistoNbin: unkown parameter
-[00h:00m:59s:324ms][INFO][BRD 00] Flushing Data
-[00h:00m:59s:434ms][INFO] Starting Run #14 in Async mode
-[00h:04m:24s:119ms][INFO] Run #14 stopped
-[00h:05m:16s:919ms][INFO] Run #14 stopped
-[00h:05m:16s:919ms][INFO][BRD 00] Flushing Data
-[00h:05m:17s:022ms][INFO][BRD 00] Data receiver thread is quitting
-[00h:05m:17s:023ms][INFO][BRD 00] Device closed
+FERSlib Log created on Fri Jun 26 19:10:55 2026 UTC
+[00h:00m:00s:000ms][INFO] Opening Device with path usb:62689
+[00h:00m:00s:044ms][INFO][BRD 00] Data receiver thread is started
+[00h:00m:00s:179ms][INFO][BRD 00] Connected board with index 0: Type=DT5202, Code=5202, PID=62689, Ch=64, FW_Rev=A1230708
+[00h:00m:00s:180ms][INFO][BRD 00] Init Readout. Tot Alloc. size = 0.28 MB
+[00h:00m:03s:517ms][WARNING][PARSER] WARNING: Open: unkown parameter
+[00h:00m:03s:517ms][WARNING][PARSER] WARNING: EnableListZeroSuppr: unkown parameter
+[00h:00m:03s:518ms][WARNING][PARSER] WARNING: EHistoNbin: unkown parameter
+[00h:00m:03s:518ms][WARNING][PARSER] WARNING: ToAHistoNbin: unkown parameter
+[00h:00m:03s:518ms][WARNING][PARSER] WARNING: ToARebin: unkown parameter
+[00h:00m:03s:518ms][WARNING][PARSER] WARNING: ToAHistoMin: unkown parameter
+[00h:00m:03s:518ms][WARNING][PARSER] WARNING: MCSHistoNbin: unkown parameter
+[00h:00m:11s:262ms][INFO][BRD 00] Flushing Data
+[00h:00m:11s:373ms][INFO] Starting Run #158 in Async mode
+[00h:00m:18s:339ms][INFO] Run #158 stopped
+[00h:09m:53s:566ms][INFO] Run #158 stopped
+[00h:09m:53s:566ms][INFO][BRD 00] Flushing Data
+[00h:09m:53s:670ms][INFO][BRD 00] Data receiver thread is quitting
+[00h:09m:53s:671ms][INFO][BRD 00] Device closed

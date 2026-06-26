@@ -53,6 +53,9 @@ struct CalvisionMonitorSnapshot {
   QString status;
   QVector<CalvisionMonitorTrace> traces;
   QVector<CalvisionFersBoardEvent> fers_events;
+  QMap<int, quint32> drs_tr0_threshold_dac;
+  QMap<int, quint32> drs_tr0_dc_offset_dac;
+  QMap<int, quint32> drs_channel_dc_offset_dac;
 };
 
 struct CalvisionFersHistogramChannel {
@@ -183,6 +186,7 @@ private:
   QScrollArea *m_trace_scroll;
   QWidget *m_trace_widget;
   QGridLayout *m_trace_layout;
+  QCheckBox *m_drs_voltage_check;
   CalvisionWaveformPlot *m_plot;
   QWidget *m_fers_page;
   QLabel *m_fers_status_label;

@@ -13,6 +13,7 @@ class QLabel;
 class QCheckBox;
 class QLineEdit;
 class QProcess;
+class QSpinBox;
 class QTableWidget;
 
 namespace eudaq {
@@ -26,6 +27,14 @@ public:
     QString model;
     QString fpga_fw;
     QString uc_fw;
+    QString summary;
+  };
+
+  struct DrsReadback {
+    QString serial;
+    QString model;
+    QString roc_fw;
+    QString amc_fw;
     QString summary;
   };
 
@@ -46,6 +55,11 @@ public:
   void saveSettings() const;
   void terminateOwnedProcesses();
   void updateFersReadbacks(const QMap<QString, FersReadback> &readbacks);
+  void updateDrsReadbacks(const QMap<QString, DrsReadback> &readbacks);
+  int configuredFersBoardColumns() const;
+  int configuredDrsBoardColumns() const;
+  void setFersT0T1OutDisableAtStop(bool enabled);
+  bool fersT0T1OutDisableAtStop() const;
 
 private:
   void setupUi();
@@ -74,7 +88,8 @@ private:
   QString launchLogDir() const;
   QStringList configuredProducerNames() const;
 
-  QCheckBox *m_enabled;
+  QSpinBox *m_stop_drain_ms;
+  bool m_fers_t0_t1_out_disable_at_stop;
   QTableWidget *m_fers_table;
   QTableWidget *m_drs_table;
   QLabel *m_status;

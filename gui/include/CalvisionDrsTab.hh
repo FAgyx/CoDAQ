@@ -23,6 +23,7 @@ public:
   void setConfigPath(const QString &path);
   bool saveConfig();
   void saveSettings() const;
+  void setBoardCount(int count);
 
   static constexpr int kMaxBoards = 16;
 
@@ -33,6 +34,7 @@ public:
     QString tooltip;
     QStringList options;
     bool optional = false;
+    bool hidden = false;
     int order = 0;
   };
 

@@ -58,6 +58,16 @@ constexpr int kDrsCorrectionGroups = 4;
 constexpr int kDrsSamples = 1024;
 constexpr int kDrsTriggerChunks = 128;
 constexpr int kMaxLegendRows = 18;
+constexpr float kDrsAdcMaximum = 4095.0f;
+constexpr float kDrsChannelFullScaleMv = 1000.0f;
+// Display TR0 after its PCB-revision >= 1 onboard x1/2 attenuation, i.e. at
+// the DRS4 input.  Its displayed full scale is therefore 1 V, not the 2 V
+// connector range.
+constexpr float kDrsTr0FullScaleMv = 1000.0f;
+constexpr float kDrsTr0ConnectorAttenuation = 2.0f;
+constexpr float kDrsDacMaximum = 65535.0f;
+constexpr float kDrsTr0ThresholdZeroDac = 26214.0f;
+constexpr float kDrsTr0ThresholdDacPerMv = 13.2f;
 constexpr int kFersChannels = 64;
 constexpr int kFersHistKinds = 4;
 constexpr int kFersHistBins = 4096;
@@ -218,6 +228,10 @@ int traceChannel(const QString &label){
 
 bool traceIsTr0(const QString &label){
   return label.contains("TR0");
+}
+
+int drsChannelMapKey(int board, int channel){
+  return (board << 8) | (channel & 0xFF);
 }
 
 QString drsTraceDisplayLabel(const QString &label){
@@ -1012,6 +1026,9 @@ bool parseFersBlock(const std::vector<uint8_t> &block,
 void parseEventRecursive(eudaq::EventSPC event,
 			 QVector<CalvisionMonitorTrace> *traces,
 			 QVector<CalvisionFersBoardEvent> *fers_events,
+			 QMap<int, quint32> *drs_tr0_threshold_dac,
+			 QMap<int, quint32> *drs_tr0_dc_offset_dac,
+			 QMap<int, quint32> *drs_channel_dc_offset_dac,
 			 QStringList *notes){
   if(!event)
     return;
@@ -1019,8 +1036,40 @@ void parseEventRecursive(eudaq::EventSPC event,
   const QString description =
     QString::fromStdString(event->GetDescription());
   if(description == "DRSProducer"){
-    for(uint32_t block_id: event->GetBlockNumList())
+    for(uint32_t block_id: event->GetBlockNumList()){
+      const auto block = event->GetBlock(block_id);
+      if(drs_tr0_threshold_dac && block.size() >= 2){
+	const int board = block[1];
+	const std::string tag = "DRS_BOARD_" + std::to_string(board)
+	  + "_TR0_THRESHOLD_DAC";
+	const uint32_t missing = std::numeric_limits<uint32_t>::max();
+	const uint32_t threshold = event->GetTag<uint32_t>(tag, missing);
+	if(threshold != missing)
+	  drs_tr0_threshold_dac->insert(board, threshold);
+
+	const std::string dc_tag = "DRS_BOARD_" + std::to_string(board)
+	  + "_TR0_DC_OFFSET_DAC";
+	const uint32_t dc_offset = event->GetTag<uint32_t>(dc_tag, missing);
+	if(drs_tr0_dc_offset_dac && dc_offset != missing)
+	  drs_tr0_dc_offset_dac->insert(board, dc_offset);
+
+	if(drs_channel_dc_offset_dac){
+	  for(int channel = 0; channel < kDrsDecodedMaxGroups * kDrsChannels;
+	      ++channel){
+	    const std::string channel_tag =
+	      "DRS_BOARD_" + std::to_string(board) + "_CH_"
+	      + std::to_string(channel) + "_DC_OFFSET_DAC";
+	    const uint32_t channel_offset =
+	      event->GetTag<uint32_t>(channel_tag, missing);
+	    if(channel_offset != missing){
+	      drs_channel_dc_offset_dac->insert(
+		drsChannelMapKey(board, channel), channel_offset);
+	    }
+	  }
+	}
+      }
       parseDrsBlock(event->GetBlock(block_id), event, traces, notes);
+    }
   }else if(description == "FERSProducer" && notes){
     int parsed = 0;
     for(uint32_t block_id: event->GetBlockNumList()){
@@ -1033,7 +1082,11 @@ void parseEventRecursive(eudaq::EventSPC event,
   }
 
   for(auto subevent: event->GetSubEvents())
-    parseEventRecursive(subevent, traces, fers_events, notes);
+    parseEventRecursive(subevent, traces, fers_events,
+			drs_tr0_threshold_dac,
+			drs_tr0_dc_offset_dac,
+			drs_channel_dc_offset_dac,
+			notes);
 }
 
 eudaq::EventSP deserializeEvent(const QByteArray &bytes, QString *error){
@@ -1088,7 +1141,11 @@ bool loadSnapshot(const QString &path, CalvisionMonitorSnapshot *snapshot,
   out.file_time = info.lastModified();
 
   QStringList notes;
-  parseEventRecursive(event, &out.traces, &out.fers_events, &notes);
+  parseEventRecursive(event, &out.traces, &out.fers_events,
+		      &out.drs_tr0_threshold_dac,
+		      &out.drs_tr0_dc_offset_dac,
+		      &out.drs_channel_dc_offset_dac,
+		      &notes);
   out.status = QString("Loaded %1 trace(s) from %2 byte dump")
 		 .arg(out.traces.size())
 		 .arg(out.file_size);
@@ -1228,7 +1285,8 @@ void drawPlotGrid(QPainter &painter,
 		  double x_max,
 		  double y_min,
 		  double y_max,
-		  const QString &x_title){
+		  const QString &x_title,
+		  const QString &y_title = QString()){
   constexpr int x_ticks = 6;
   constexpr int y_ticks = 5;
 
@@ -1285,6 +1343,16 @@ void drawPlotGrid(QPainter &painter,
 			  16),
 		   Qt::AlignHCenter | Qt::AlignTop,
 		   x_title);
+  if(!y_title.isEmpty()){
+    painter.save();
+    painter.translate(13.0, plot_rect.center().y());
+    painter.rotate(-90.0);
+    painter.drawText(QRectF(-plot_rect.height() / 2.0, -8.0,
+			   plot_rect.height(), 16.0),
+		     Qt::AlignHCenter | Qt::AlignVCenter,
+		     y_title);
+    painter.restore();
+  }
   painter.restore();
 }
 
@@ -1293,7 +1361,8 @@ void drawPlotGrid(QPainter &painter,
 class CalvisionWaveformPlot : public QWidget {
 public:
   explicit CalvisionWaveformPlot(QWidget *parent = nullptr)
-    : QWidget(parent) {
+    : QWidget(parent),
+      m_voltage_mode(false) {
     setMinimumHeight(360);
     setAutoFillBackground(true);
   }
@@ -1303,6 +1372,58 @@ public:
     update();
   }
 
+  void setVoltageMode(bool enabled){
+    if(m_voltage_mode == enabled)
+      return;
+    m_voltage_mode = enabled;
+    update();
+  }
+
+private:
+  float tr0ThresholdMv(uint32_t threshold_dac) const{
+    return (static_cast<float>(threshold_dac) - kDrsTr0ThresholdZeroDac) /
+      (kDrsTr0ThresholdDacPerMv * kDrsTr0ConnectorAttenuation);
+  }
+
+  float tr0CenterMv(int board) const{
+    const uint32_t dc_dac = std::min<uint32_t>(
+      m_snapshot.drs_tr0_dc_offset_dac.value(board, 32768u), 65535u);
+    return -0.5f * kDrsTr0FullScaleMv
+      + static_cast<float>(dc_dac) * kDrsTr0FullScaleMv / kDrsDacMaximum;
+  }
+
+  float displaySample(const CalvisionMonitorTrace &trace, float adc) const{
+    if(!m_voltage_mode)
+      return adc;
+
+    const int board = traceBoard(trace.label);
+    if(traceIsTr0(trace.label)){
+      const float range_low = tr0CenterMv(board)
+        - 0.5f * kDrsTr0FullScaleMv;
+      return range_low + adc * kDrsTr0FullScaleMv / kDrsAdcMaximum;
+    }
+
+    const int channel = traceChannel(trace.label);
+    const uint32_t dc_dac = std::min<uint32_t>(
+      m_snapshot.drs_channel_dc_offset_dac.value(
+	 drsChannelMapKey(board, channel), 32768u), 65535u);
+    const float center_mv = -0.5f * kDrsChannelFullScaleMv
+      + static_cast<float>(dc_dac) * kDrsChannelFullScaleMv /
+	kDrsDacMaximum;
+    const float range_low = center_mv - 0.5f * kDrsChannelFullScaleMv;
+    return range_low + adc * kDrsChannelFullScaleMv / kDrsAdcMaximum;
+  }
+
+  float thresholdGuideValue(int board, uint32_t threshold_dac) const{
+    const float threshold_mv = tr0ThresholdMv(threshold_dac);
+    if(m_voltage_mode)
+      return threshold_mv;
+    const float range_low = tr0CenterMv(board)
+      - 0.5f * kDrsTr0FullScaleMv;
+    return (threshold_mv - range_low) * kDrsAdcMaximum /
+      kDrsTr0FullScaleMv;
+  }
+
 protected:
   void paintEvent(QPaintEvent *) override{
     QPainter painter(this);
@@ -1310,7 +1431,7 @@ protected:
     painter.setRenderHint(QPainter::Antialiasing, true);
 
     const QRectF plot_rect =
-      rect().adjusted(58, 16, -18, -54);
+	      rect().adjusted(72, 16, -18, -54);
     painter.setPen(QPen(QColor(210, 210, 210), 1));
     painter.drawRect(plot_rect);
 
@@ -1324,17 +1445,38 @@ protected:
     float min_value = std::numeric_limits<float>::max();
     float max_value = std::numeric_limits<float>::lowest();
     int max_samples = 0;
+    QMap<int, float> threshold_guides;
+    QSet<int> selected_tr0_boards;
+    for(const auto &trace: m_snapshot.traces){
+      if(traceIsTr0(trace.label))
+	selected_tr0_boards.insert(traceBoard(trace.label));
+    }
+    for(auto threshold_it = m_snapshot.drs_tr0_threshold_dac.constBegin();
+	threshold_it != m_snapshot.drs_tr0_threshold_dac.constEnd();
+	++threshold_it){
+      if(!selected_tr0_boards.contains(threshold_it.key()))
+	continue;
+      const uint32_t dac = std::min<uint32_t>(threshold_it.value(), 65535u);
+      const float guide = thresholdGuideValue(threshold_it.key(), dac);
+      threshold_guides.insert(threshold_it.key(), guide);
+      min_value = std::min(min_value, guide);
+      max_value = std::max(max_value, guide);
+    }
     for(const auto &trace: m_snapshot.traces){
       max_samples = std::max(max_samples, trace.samples.size());
       for(float value: trace.samples){
-	min_value = std::min(min_value, value);
-	max_value = std::max(max_value, value);
+	const float display_value = displaySample(trace, value);
+	min_value = std::min(min_value, display_value);
+	max_value = std::max(max_value, display_value);
       }
     }
     if(!(min_value < max_value)){
       min_value -= 1.0f;
       max_value += 1.0f;
     }
+    const float y_padding = (max_value - min_value) * 0.05f;
+    min_value -= y_padding;
+    max_value += y_padding;
     if(max_samples < 2)
       max_samples = 2;
 
@@ -1344,7 +1486,36 @@ protected:
 		 static_cast<double>(max_samples - 1),
 		 static_cast<double>(min_value),
 		 static_cast<double>(max_value),
-		 "sample");
+		 "sample",
+		 m_voltage_mode ? "DRS input voltage (mV)" : "ADC count");
+
+    int threshold_label_row = 0;
+    for(auto it = threshold_guides.constBegin();
+	it != threshold_guides.constEnd(); ++it){
+      const float guide = it.value();
+      const double fraction =
+	(guide - min_value) / (max_value - min_value);
+      const double y = plot_rect.bottom() - fraction * plot_rect.height();
+      painter.setPen(QPen(QColor(210, 45, 45), 1.4, Qt::DashLine));
+      painter.drawLine(QPointF(plot_rect.left(), y),
+		       QPointF(plot_rect.right(), y));
+      const uint32_t dac = m_snapshot.drs_tr0_threshold_dac.value(it.key());
+      const QString label =
+	QString("DRS%1 TR0 threshold %2 %3 (DAC %4)")
+	  .arg(it.key())
+	  .arg(guide, 0, 'f', 1)
+	  .arg(m_voltage_mode ? "mV" : "ADC")
+	  .arg(dac);
+      painter.setPen(QColor(170, 30, 30));
+      painter.drawText(
+	QRectF(plot_rect.left() + 6,
+	       y - 18 - threshold_label_row * 16,
+	       plot_rect.width() - 12,
+	       16),
+	Qt::AlignRight | Qt::AlignVCenter,
+	label);
+      ++threshold_label_row;
+    }
 
     const int n_traces = m_snapshot.traces.size();
     for(int trace_index = 0; trace_index < n_traces; ++trace_index){
@@ -1358,8 +1529,9 @@ protected:
 	static_cast<double>(std::max(1, trace.samples.size() - 1));
       for(int i = 0; i < trace.samples.size(); ++i){
 	const double x = plot_rect.left() + i * x_scale;
+	const float display_value = displaySample(trace, trace.samples[i]);
 	const double fraction =
-	  (trace.samples[i] - min_value) / (max_value - min_value);
+	  (display_value - min_value) / (max_value - min_value);
 	const double y = plot_rect.bottom() - fraction * plot_rect.height();
 	polyline << QPointF(x, y);
       }
@@ -1387,6 +1559,7 @@ protected:
 
 private:
   CalvisionMonitorSnapshot m_snapshot;
+  bool m_voltage_mode;
 };
 
 class CalvisionHistogramPlot : public QWidget {
@@ -1619,6 +1792,7 @@ CalvisionMonitorTab::CalvisionMonitorTab(QWidget *parent)
     m_trace_scroll(new QScrollArea(this)),
     m_trace_widget(new QWidget(m_trace_scroll)),
     m_trace_layout(new QGridLayout(m_trace_widget)),
+    m_drs_voltage_check(new QCheckBox("Voltage (mV)", m_drs_page)),
     m_plot(new CalvisionWaveformPlot(this)),
     m_fers_page(new QWidget(m_tabs)),
     m_fers_status_label(new QLabel("FERS histograms waiting for latest event", m_fers_page)),
@@ -1662,6 +1836,15 @@ CalvisionMonitorTab::CalvisionMonitorTab(QWidget *parent)
   layout->addWidget(m_status_label);
 
   auto drs_layout = new QVBoxLayout(m_drs_page);
+  auto drs_options_layout = new QHBoxLayout();
+  m_drs_voltage_check->setChecked(false);
+  m_drs_voltage_check->setToolTip(
+    "Toggle the DRS waveform Y axis between ADC counts and millivolts. "
+    "TR0 is shown after its onboard x1/2 attenuation (the voltage seen by "
+    "the DRS4), using a 1 V full-scale range.");
+  drs_options_layout->addWidget(m_drs_voltage_check);
+  drs_options_layout->addStretch(1);
+  drs_layout->addLayout(drs_options_layout);
   auto display_layout = new QHBoxLayout();
   auto selector_layout = new QVBoxLayout();
   selector_layout->addWidget(new QLabel("Boards", m_drs_page));
@@ -1740,6 +1923,8 @@ CalvisionMonitorTab::CalvisionMonitorTab(QWidget *parent)
   });
   connect(m_fers_reset_button, &QPushButton::clicked,
 	  this, &CalvisionMonitorTab::resetFersHistograms);
+  connect(m_drs_voltage_check, &QCheckBox::toggled,
+	  m_plot, &CalvisionWaveformPlot::setVoltageMode);
 
   m_reader->moveToThread(m_thread);
   m_histogram_reader->moveToThread(m_histogram_thread);

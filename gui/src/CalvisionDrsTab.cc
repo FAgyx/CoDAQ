@@ -2,6 +2,7 @@
 
 #include <QComboBox>
 #include <QDir>
+#include <QDoubleValidator>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -9,6 +10,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollArea>
@@ -21,12 +23,111 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
 
 namespace {
 constexpr const char *kDefaultDrsConfigPath =
     "config/drs/WaveDumpConfig_X742.txt";
 constexpr const char *kLastDrsConfigPath =
     "config/drs/config_last.txt";
+
+// DT5742B/TR0 voltage presentation (mezzanine PCB revision >= 1).
+//
+// The DC-offset DAC is specified by CAEN as a 16-bit setting spanning
+// -1 V to +1 V.  The fast-trigger threshold calibration follows the values
+// in CAEN UM5695, table 2.1: DAC 26214 is 0 mV at the TR0 connector and a
+// -100 mV connector threshold is DAC 24894 (1320 counts per 100 mV).  The
+// GUI presents threshold voltage after the PCB-revision >= 1 onboard x1/2
+// attenuation, so its slope is 26.4 DAC counts per displayed mV.  Keep the
+// two conversions independent: WaveDump and the hardware still receive the
+// raw 16-bit values.
+constexpr double kTr0DacMaximum = 65535.0;
+constexpr double kTr0DcMinimumMv = -1000.0;
+constexpr double kTr0DcSpanMv = 2000.0;
+constexpr double kTr0ThresholdZeroDac = 26214.0;
+constexpr double kTr0ThresholdDacPerMv = 26.4;
+
+enum class Tr0VoltageKind {
+  None,
+  DcOffset,
+  TriggerThreshold
+};
+
+Tr0VoltageKind tr0VoltageKind(const QString &section, const QString &key) {
+  if (section != "TR0") {
+    return Tr0VoltageKind::None;
+  }
+  if (key == "DC_OFFSET") {
+    return Tr0VoltageKind::DcOffset;
+  }
+  if (key == "TRIGGER_THRESHOLD") {
+    return Tr0VoltageKind::TriggerThreshold;
+  }
+  return Tr0VoltageKind::None;
+}
+
+double tr0DacToMv(Tr0VoltageKind kind, double dac) {
+  if (kind == Tr0VoltageKind::DcOffset) {
+    return kTr0DcMinimumMv + dac * kTr0DcSpanMv / kTr0DacMaximum;
+  }
+  return (dac - kTr0ThresholdZeroDac) / kTr0ThresholdDacPerMv;
+}
+
+double tr0MvToDac(Tr0VoltageKind kind, double mv) {
+  if (kind == Tr0VoltageKind::DcOffset) {
+    return (mv - kTr0DcMinimumMv) * kTr0DacMaximum / kTr0DcSpanMv;
+  }
+  return kTr0ThresholdZeroDac + mv * kTr0ThresholdDacPerMv;
+}
+
+bool parseTr0Dac(const QString &text, uint32_t *dac) {
+  bool ok = false;
+  const uint32_t parsed = text.trimmed().toUInt(&ok, 0);
+  if (!ok || parsed > static_cast<uint32_t>(kTr0DacMaximum)) {
+    return false;
+  }
+  if (dac) {
+    *dac = parsed;
+  }
+  return true;
+}
+
+QString tr0VoltageDisplay(Tr0VoltageKind kind, const QString &raw_dac) {
+  uint32_t dac = 0;
+  if (!parseTr0Dac(raw_dac, &dac)) {
+    return raw_dac.trimmed();
+  }
+  return QString::number(tr0DacToMv(kind, dac), 'f', 3);
+}
+
+bool tr0VoltageToRawDac(Tr0VoltageKind kind,
+                        const QString &voltage_text,
+                        QString *raw_dac) {
+  bool ok = false;
+  const double mv = QLocale::c().toDouble(voltage_text.trimmed(), &ok);
+  if (!ok || !std::isfinite(mv)) {
+    return false;
+  }
+  const double dac = tr0MvToDac(kind, mv);
+  if (dac < 0.0 || dac > kTr0DacMaximum) {
+    return false;
+  }
+  if (raw_dac) {
+    *raw_dac = QString::number(static_cast<qulonglong>(std::llround(dac)));
+  }
+  return true;
+}
+
+QString tr0RawDacTooltip(const QString &base, const QString &raw_dac) {
+  QString text = base;
+  if (!text.isEmpty()) {
+    text += "\n";
+  }
+  text += raw_dac.trimmed().isEmpty()
+              ? "Raw WaveDump DAC: inherited"
+              : "Raw WaveDump DAC: " + raw_dac.trimmed();
+  return text;
+}
 
 QStringList kDefaultSections() {
   return {"COMMON", "0", "1", "TR0"};
@@ -181,6 +282,42 @@ bool parseBoardOverrideComment(const QString &line,
   return true;
 }
 
+QString builtInDefaultValue(const QString &section, const QString &key) {
+  if (section == "COMMON" && key == "ACQUISITION_MODE") {
+    return "SW_CONTROLLED";
+  }
+  if (section == "COMMON" && key == "GPI_START_MODE") {
+    return "LEVEL";
+  }
+  return QString();
+}
+
+QString normalizeLoadedValue(const QString &section,
+                             const QString &key,
+                             const QString &value) {
+  const QString trimmed = value.trimmed();
+  if (section == "COMMON" && key == "ACQUISITION_MODE") {
+    if (trimmed == "S_IN_CONTROLLED") {
+      return "GPI_CONTROLLED";
+    }
+    if (trimmed == "FIRST_TRIGGER_CONTROLLED") {
+      return "FIRST_TRG_CONTROLLED";
+    }
+    if (trimmed == "LVDS_CONTROLLED") {
+      return "SW_CONTROLLED";
+    }
+  }
+  if (section == "COMMON" && key == "GPI_START_MODE") {
+    if (trimmed == "START_STOP_ON_LEVEL") {
+      return "LEVEL";
+    }
+    if (trimmed == "START_ON_EDGE") {
+      return "EDGE";
+    }
+  }
+  return value;
+}
+
 void addParam(std::vector<CalvisionDrsTab::ParamDef> *params,
               const QString &section,
               const QString &key,
@@ -188,7 +325,8 @@ void addParam(std::vector<CalvisionDrsTab::ParamDef> *params,
               const QString &tooltip,
               const QStringList &options,
               bool optional,
-              int *order) {
+              int *order,
+              bool hidden = false) {
   CalvisionDrsTab::ParamDef param;
   param.section = section;
   param.key = key;
@@ -196,6 +334,7 @@ void addParam(std::vector<CalvisionDrsTab::ParamDef> *params,
   param.tooltip = tooltip;
   param.options = options;
   param.optional = optional;
+  param.hidden = hidden;
   param.order = (*order)++;
   params->push_back(param);
 }
@@ -389,6 +528,23 @@ void CalvisionDrsTab::buildDefinitions() {
            {}, false, &order);
   addParam(&m_params, "COMMON", "PULSE_POLARITY", "Pulse Polarity",
            "Input signal polarity.", {"POSITIVE", "NEGATIVE"}, false, &order);
+  addParam(&m_params, "COMMON", "ACQUISITION_MODE", "Acquisition Control",
+           "Controls how the DRS acquisition/run state is enabled. "
+           "Register 0x8100 bits[1:0]: 00=SW_CONTROLLED, "
+           "01=S-IN/GPI_CONTROLLED (GPI for Desktop/NIM, S-IN for VME), "
+           "10=FIRST_TRG_CONTROLLED. coDAQ arms/disarms with bit[2]. "
+           "Manual option 11=LVDS_CONTROLLED is VME-only, so it is not "
+           "offered for this DT5742 Desktop/NIM setup.",
+           {"SW_CONTROLLED", "GPI_CONTROLLED", "FIRST_TRG_CONTROLLED"},
+           false, &order);
+  addParam(&m_params, "COMMON", "GPI_START_MODE", "GPI Start Mode",
+           "Only used with Acquisition Control = GPI_CONTROLLED. LEVEL "
+           "means bit[11]=0: acquisition runs while GPI is high and stops "
+           "while GPI is low. EDGE means bit[11]=1: acquisition starts on "
+           "the GPI rising edge and must be stopped by software; this "
+           "requires ROC FPGA firmware revision 4.22 or newer. coDAQ writes "
+           "bit[11]=0 when Acquisition Control is not GPI_CONTROLLED.",
+           {"LEVEL", "EDGE"}, false, &order);
   addParam(&m_params, "COMMON", "EXTERNAL_TRIGGER", "External Trigger",
            "External trigger input mode.",
            {"DISABLED", "ACQUISITION_ONLY", "ACQUISITION_AND_TRGOUT"},
@@ -400,10 +556,15 @@ void CalvisionDrsTab::buildDefinitions() {
            "Fast Trigger Digitizing",
            "Digitize the fast trigger signal as channel 8 for each group.",
            {"YES", "NO"}, false, &order);
-  addParam(&m_params, "COMMON", "CORRECTION_LEVEL", "Correction Level",
-           "X742 correction level. Examples: AUTO, or '7 AUTO', or "
-           "'7 13 Table_gr0 Table_gr2 Table_gr3'.",
-           {}, false, &order);
+  addParam(&m_params, "COMMON", "CORRECTION_LEVEL",
+           "WaveDump Correction Level",
+           "WaveDump X742 manual-correction mask: value 1=capacitor-cell "
+           "baseline, value 2=sample-position baseline, value 4=sampling time; "
+           "7 enables all three. AUTO selects CAEN automatic tables. The "
+           "coDAQ producer uses the separate Baseline correction checkbox as "
+           "its master switch; leave this field AUTO unless using WaveDump "
+           "manual correction tables.",
+           {}, false, &order, true);
   addParam(&m_params, "COMMON", "DRS4_FREQUENCY", "DRS4 Frequency",
            "0=5 GHz, 1=2.5 GHz, 2=1 GHz, 3=750 MHz.",
            {"0", "1", "2", "3"}, false, &order);
@@ -459,10 +620,23 @@ void CalvisionDrsTab::buildDefinitions() {
   }
 
   for (const QString &section : QStringList{"TR0"}) {
-    addParam(&m_params, section, "DC_OFFSET", "DC Offset",
-             "Fast trigger DC offset DAC setting.", {}, false, &order);
-    addParam(&m_params, section, "TRIGGER_THRESHOLD", "Trigger Threshold",
-             "Fast trigger threshold DAC setting.", {}, false, &order);
+    addParam(&m_params, section, "DC_OFFSET",
+             "DC Offset, connector-equivalent (mV)",
+             "Positions the TR0 acquisition window; it is not added to the "
+             "displayed waveform. The GUI value is before the PCB-revision "
+             ">= 1 onboard x1/2 attenuation, so the DRS4 window-center shift "
+             "is half the entered value. For example, 0 mV selects the "
+             "nominal -500 to +500 mV DRS4 window; +500 mV selects about "
+             "-250 to +750 mV. The raw conversion is "
+             "DAC = round((mV + 1000) * 65535 / 2000).",
+             {}, false, &order);
+    addParam(&m_params, section, "TRIGGER_THRESHOLD",
+             "Trigger Threshold at DRS4 (mV)",
+             "TR0 comparison level after the onboard x1/2 attenuation for "
+             "DT5742B mezzanine PCB revision >= 1. This is converted "
+             "independently of DC Offset: "
+             "DAC = round(26214 + 26.4 * mV). Negative mV values are valid.",
+             {}, false, &order);
   }
 }
 
@@ -471,6 +645,7 @@ bool CalvisionDrsTab::loadConfig() {
   m_values.clear();
   for (const ParamDef &param : m_params) {
     ParamState state;
+    state.default_value = builtInDefaultValue(param.section, param.key);
     state.board_values.assign(kMaxBoards, QString());
     m_values[stateKey(param.section, param.key)] = state;
   }
@@ -511,7 +686,9 @@ bool CalvisionDrsTab::loadConfig() {
       const QString id = stateKey(override_section, override_key);
       if (board >= 0 && board < kMaxBoards &&
           m_values.find(id) != m_values.end()) {
-        m_values[id].board_values[board] = override_value;
+        m_values[id].board_values[board] =
+            normalizeLoadedValue(override_section, override_key,
+                                 override_value);
       }
       continue;
     }
@@ -536,7 +713,8 @@ bool CalvisionDrsTab::loadConfig() {
       state.board_values.assign(kMaxBoards, QString());
       state_it = m_values.emplace(id, state).first;
     }
-    state_it->second.default_value = value;
+    state_it->second.default_value =
+        normalizeLoadedValue(current_section, key, value);
   }
 
   m_loading = true;
@@ -585,8 +763,29 @@ QWidget *CalvisionDrsTab::buildSectionTab(const QString &section) {
   }
 
   int row = 1;
+  if (section == "TR0") {
+    auto note = new QLabel(
+        "<b>TR0 voltage convention (PCB revision &gt;= 1, onboard x1/2 "
+        "attenuation)</b><br>"
+        "Trigger Threshold is entered at the DRS4 input, after attenuation; "
+        "250 mV means a 250 mV comparator threshold and corresponds to "
+        "500 mV at the connector. Negative thresholds are valid; select "
+        "NEGATIVE Pulse Polarity for negative-going pulses.<br>"
+        "DC Offset is connector-equivalent (before attenuation) and positions "
+        "the 1 V DRS4 acquisition window; it is not added to the monitored "
+        "waveform. DC Offset 0 mV gives approximately -500 to +500 mV at "
+        "the DRS4 input; +500 mV gives approximately -250 to +750 mV.",
+        content);
+    note->setWordWrap(true);
+    note->setTextFormat(Qt::RichText);
+    note->setStyleSheet(
+        "QLabel { background: #eef5ff; border: 1px solid #aac4e8; "
+        "padding: 7px; }");
+    grid->addWidget(note, row, 0, 1, boardCount() + 2);
+    ++row;
+  }
   for (const ParamDef &param : m_params) {
-    if (param.section != section) {
+    if (param.section != section || param.hidden) {
       continue;
     }
     const auto state_it = m_values.find(stateKey(param.section, param.key));
@@ -624,7 +823,8 @@ QWidget *CalvisionDrsTab::makeEditor(QWidget *parent,
   const QString tooltip = editorTooltip(param, board_override);
   if (!param.options.isEmpty()) {
     auto combo = new QComboBox(parent);
-    combo->setEditable(true);
+    combo->setEditable(param.key != "ACQUISITION_MODE" &&
+                       param.key != "GPI_START_MODE");
     if (board_override || param.optional) {
       combo->addItem("");
     }
@@ -644,6 +844,69 @@ QWidget *CalvisionDrsTab::makeEditor(QWidget *parent,
                             board_override ? board : -1);
             });
     return combo;
+  }
+
+  const Tr0VoltageKind voltage_kind =
+      tr0VoltageKind(param.section, param.key);
+  if (voltage_kind != Tr0VoltageKind::None) {
+    auto container = new QWidget(parent);
+    auto row = new QHBoxLayout(container);
+    row->setContentsMargins(0, 0, 0, 0);
+    row->setSpacing(6);
+
+    auto edit = new QLineEdit(tr0VoltageDisplay(voltage_kind, value),
+                              container);
+    edit->setMinimumWidth(120);
+    if (board_override) {
+      edit->setPlaceholderText("inherit");
+    }
+
+    auto dac_label = new QLabel(container);
+    dac_label->setMinimumWidth(78);
+    dac_label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    const auto set_dac_label =
+        [dac_label, board_override](const QString &raw_dac) {
+      dac_label->setText(raw_dac.trimmed().isEmpty()
+                             ? (board_override ? "DAC: inherit" : "DAC: —")
+                             : "DAC: " + raw_dac.trimmed());
+    };
+    set_dac_label(value);
+    row->addWidget(edit, 1);
+    row->addWidget(dac_label);
+
+    const double minimum_mv = tr0DacToMv(voltage_kind, 0.0);
+    const double maximum_mv =
+        tr0DacToMv(voltage_kind, kTr0DacMaximum);
+    auto validator = new QDoubleValidator(minimum_mv, maximum_mv, 3, edit);
+    validator->setNotation(QDoubleValidator::StandardNotation);
+    validator->setLocale(QLocale::c());
+    edit->setValidator(validator);
+    edit->setToolTip(tr0RawDacTooltip(tooltip, value));
+    dac_label->setToolTip(tooltip);
+
+    connect(edit, &QLineEdit::textChanged,
+            this, [this, edit, set_dac_label, voltage_kind, tooltip,
+                   section = param.section, key = param.key,
+                   board_override, board](const QString &text) {
+              if (text.trimmed().isEmpty()) {
+                if (board_override) {
+                  setParamValue(section, key, QString(), board);
+                  edit->setToolTip(tr0RawDacTooltip(tooltip, QString()));
+                  set_dac_label(QString());
+                }
+                return;
+              }
+
+              QString raw_dac;
+              if (!tr0VoltageToRawDac(voltage_kind, text, &raw_dac)) {
+                return;
+              }
+              setParamValue(section, key, raw_dac,
+                            board_override ? board : -1);
+              edit->setToolTip(tr0RawDacTooltip(tooltip, raw_dac));
+              set_dac_label(raw_dac);
+            });
+    return container;
   }
 
   auto edit = new QLineEdit(value.trimmed(), parent);
@@ -805,6 +1068,12 @@ void CalvisionDrsTab::saveSettings() const {
     settings.setValue("boardColumns", m_board_count->value());
   }
   settings.endGroup();
+}
+
+void CalvisionDrsTab::setBoardCount(int count) {
+  if (m_board_count) {
+    m_board_count->setValue(std::max(1, std::min(kMaxBoards, count)));
+  }
 }
 
 void CalvisionDrsTab::setParamValue(const QString &section,

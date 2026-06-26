@@ -19,9 +19,7 @@ public:
   explicit CalvisionConfTab(QWidget *parent = nullptr);
 
   QString templatePath() const;
-  void setTemplatePath(const QString &path);
   bool saveTemplate();
-  void saveSettings() const;
 
 private:
   struct ConfigRecord {
@@ -51,12 +49,10 @@ private:
                      const QString &value,
                      const QString &tooltip,
                      const std::vector<int> &records);
-  QString normalizedTemplatePath(const QString &path) const;
-  bool isGeneratedDeviceConfig(const QString &path) const;
-  QString defaultTemplatePath() const;
+  bool writeLastConfiguration(const QString &contents);
+  bool writeInternalTemplate(const QString &contents);
   void setStatus(const QString &text);
 
-  QLineEdit *m_path;
   QScrollArea *m_scroll;
   QVBoxLayout *m_form_layout;
   QLabel *m_status;

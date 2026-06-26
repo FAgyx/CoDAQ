@@ -1,5 +1,7 @@
 #include "RunControlModel.hh"
 
+#include <algorithm>
+#include <cctype>
 #include <vector>
 #include <string>
 #include "qmetatype.h"
@@ -7,18 +9,38 @@
 std::vector<QString> RunControlModel::m_str_header={"type", "name", "state", "connection", "message", "information"};
 
 namespace {
+bool isDrsProducerConnection(const std::string &connection_type,
+                             const std::string &connection_name) {
+  if (connection_type != "Producer") {
+    return false;
+  }
+
+  std::string lower_name = connection_name;
+  std::transform(lower_name.begin(), lower_name.end(), lower_name.begin(),
+                 [](unsigned char c) { return std::tolower(c); });
+  return lower_name.find("drs") != std::string::npos;
+}
+
 bool hideFromConnectionInformation(const std::string &connection_type,
+                                   const std::string &connection_name,
                                    const std::string &tag) {
+  if (isDrsProducerConnection(connection_type, connection_name)) {
+    return tag != "EventN";
+  }
+
   const bool data_collector_tag =
       connection_type == "DataCollector" &&
       (tag == "MonitorEventN" || tag == "SyncDropN" || tag == "_SERVER");
+  const bool drs_board_status_tag =
+      tag == "DRS_INFO" ||
+      tag.rfind("DRS_BRD", 0) == 0 ||
+      tag.rfind("DRS_BOARD_", 0) == 0;
   return data_collector_tag ||
+         drs_board_status_tag ||
          tag == "FERS_BOARD_COUNT" ||
          tag == "FERS_INFO" ||
          tag.rfind("FERS_HV_", 0) == 0 ||
          tag.rfind("FERS_BRD", 0) == 0 ||
-         (tag.rfind("DRS_BOARD_", 0) == 0 &&
-          tag.find("_CORRECTION_") != std::string::npos) ||
          tag.rfind("LatestEventDump", 0) == 0 ||
          tag.rfind("FersHistogram", 0) == 0 ||
          tag.rfind("Fast", 0) == 0;
@@ -92,7 +114,8 @@ QVariant RunControlModel::data(const QModelIndex &index, int role) const {
       if(sta){
 	auto tags = sta->GetTags();
 	for(auto &tag: tags){
-          if (hideFromConnectionInformation(con->GetType(), tag.first)) {
+          if (hideFromConnectionInformation(con->GetType(), con->GetName(),
+                                            tag.first)) {
             continue;
           }
 	  info += ("<"+tag.first+"> ");

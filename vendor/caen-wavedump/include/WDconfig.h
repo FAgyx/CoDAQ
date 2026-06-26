@@ -33,6 +33,11 @@
 */
 int ParseConfigFile(FILE *f_ini, WaveDumpConfig_t *WDcfg);
 
+/* Complete board-dependent fields (Nch, MaxGroupNumber, sample period) that
+ * cannot be determined while parsing the text configuration alone. */
+int GetMoreBoardInfo(int handle, CAEN_DGTZ_BoardInfo_t BoardInfo,
+                     WaveDumpConfig_t *WDcfg);
+
 /*! \fn      int WriteRegisterBitmask(int32_t handle, uint32_t address, uint32_t data, uint32_t mask)
 *   \brief   writes 'data' on register at 'address' using 'mask' as bitmask
 *

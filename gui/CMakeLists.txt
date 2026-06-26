@@ -10,8 +10,7 @@ set(GUI_SOURCES
   src/CalvisionLogTab.cc
   src/CalvisionMonitorTab.cc
   src/LogCollectorModel.cc
-  src/RunControlModel.cc
-  src/scanHelper.cc)
+  src/RunControlModel.cc)
 
 qt5_wrap_ui(GUI_UI_SOURCES ui/euRun.ui)
 qt5_wrap_cpp(GUI_MOC_SOURCES
@@ -32,4 +31,3 @@ target_include_directories(euRun
 target_link_libraries(euRun PRIVATE eudaq_core Qt5::Widgets)
 
 install(TARGETS euRun RUNTIME DESTINATION bin)
-

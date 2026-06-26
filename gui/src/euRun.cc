@@ -1,8 +1,10 @@
 #include <QApplication>
 #include <QDateTime>
 #include <QEventLoop>
+#include <QFile>
 #include <QFileInfo>
 #include <QLabel>
+#include <QSaveFile>
 #include <QTabWidget>
 #include <fstream>
 #include <algorithm>
@@ -32,6 +34,51 @@ QString patternFileName(const std::string &pattern, const QString &fallback) {
 QString runStateHtml(const QString &state, const QString &color) {
   return QString("<font size=12 color='%1'><b>Current State: %2 </b></font>")
       .arg(color, state);
+}
+
+QString hardwareConfigArchiveName(const QString &producer_name,
+                                  const QString &family) {
+  QString safe_name = producer_name;
+  for (QChar &ch : safe_name) {
+    if (!ch.isLetterOrNumber() && ch != '-' && ch != '_') {
+      ch = '_';
+    }
+  }
+  return family + "_config_" + safe_name + ".txt";
+}
+
+void copyHardwareConfig(const QString &source_path,
+                        const QString &destination_path) {
+  QFile source(source_path);
+  if (!source.open(QIODevice::ReadOnly)) {
+    EUDAQ_THROW("Unable to read hardware configuration "
+                + source_path.toStdString() + ": "
+                + source.errorString().toStdString());
+  }
+
+  QSaveFile destination(destination_path);
+  if (!destination.open(QIODevice::WriteOnly)) {
+    EUDAQ_THROW("Unable to create hardware configuration snapshot "
+                + destination_path.toStdString() + ": "
+                + destination.errorString().toStdString());
+  }
+
+  const QByteArray contents = source.readAll();
+  if (source.error() != QFileDevice::NoError) {
+    EUDAQ_THROW("Unable to read hardware configuration "
+                + source_path.toStdString() + ": "
+                + source.errorString().toStdString());
+  }
+  if (destination.write(contents) != contents.size()) {
+    EUDAQ_THROW("Unable to write hardware configuration snapshot "
+                + destination_path.toStdString() + ": "
+                + destination.errorString().toStdString());
+  }
+  if (!destination.commit()) {
+    EUDAQ_THROW("Unable to commit hardware configuration snapshot "
+                + destination_path.toStdString() + ": "
+                + destination.errorString().toStdString());
+  }
 }
 
 struct StatusGridTag {
@@ -92,8 +139,6 @@ const std::vector<StatusGridTag> kBuilderStatusTags = {
 RunControlGUI::RunControlGUI(const std::string &runcontrol_address)
   : QMainWindow(nullptr),
     m_display_col(0),
-    m_scan_active(false),
-    m_scan_interrupt_received(false),
     m_save_config_at_run_start(true),
     m_runcontrol_address(runControlClientAddress(runcontrol_address)),
     m_display_row(0),
@@ -161,8 +206,6 @@ RunControlGUI::RunControlGUI(const std::string &runcontrol_address)
   m_lastexit_success = settings.value("successexit", 1).toUInt();
   geom_from_last_program_run.setSize(settings.value("size", geom.size()).toSize());
   geom_from_last_program_run.moveTo(settings.value("pos", geom.topLeft()).toPoint());
-  txtScanFile
-    ->setText(settings.value("lastScanFile", "scan file not set").toString());
   txtDataPath
     ->setText(settings.value("lastDataPath", QDir::currentPath()).toString());
   comboDrsPayloadMode->clear();
@@ -186,6 +229,15 @@ RunControlGUI::RunControlGUI(const std::string &runcontrol_address)
     event_build_index = 0;
   }
   comboEventBuildMode->setCurrentIndex(event_build_index);
+  chkFersTriggerEnabled->setChecked(
+      settings.value("fersTriggerEnabled", true).toBool());
+  chkFersT0T1OutDisableAtStop->setChecked(
+      settings.value("fersT0T1OutDisableAtStop",
+                     settings.value("zeroT0OutOnStop", true)).toBool());
+  if (m_device_tab) {
+    m_device_tab->setFersT0T1OutDisableAtStop(
+        chkFersT0T1OutDisableAtStop->isChecked());
+  }
 
   settings.endGroup();
 
@@ -206,7 +258,6 @@ RunControlGUI::RunControlGUI(const std::string &runcontrol_address)
 
   setWindowTitle("coDAQ Run Control " PACKAGE_VERSION);
   connect(&m_timer_display, SIGNAL(timeout()), this, SLOT(DisplayTimer()));
-  connect(&m_scanningTimer,SIGNAL(timeout()), this, SLOT(nextStep()));
   m_timer_display.start(1000); // internal update time of GUI
   btnInit->setEnabled(1);
   btnConfig->setEnabled(0);
@@ -260,10 +311,23 @@ void RunControlGUI::setupDevicesTab() {
   m_main_tabs->addTab(m_fers_tab, "FERS");
   m_drs_tab = new CalvisionDrsTab(m_main_tabs);
   m_main_tabs->addTab(m_drs_tab, "DRS");
+  syncDeviceBoardCounts();
   m_monitor_tab = new CalvisionMonitorTab(m_main_tabs);
   m_main_tabs->addTab(m_monitor_tab, "Monitor");
   m_conf_tab = new CalvisionConfTab(m_main_tabs);
   m_main_tabs->addTab(m_conf_tab, "Conf");
+}
+
+void RunControlGUI::syncDeviceBoardCounts() {
+  if (!m_device_tab) {
+    return;
+  }
+  if (m_fers_tab) {
+    m_fers_tab->setBoardCount(m_device_tab->configuredFersBoardColumns());
+  }
+  if (m_drs_tab) {
+    m_drs_tab->setBoardCount(m_device_tab->configuredDrsBoardColumns());
+  }
 }
 
 void RunControlGUI::requestFersHvMonitorUpdate() {
@@ -338,6 +402,146 @@ void RunControlGUI::requestFersHvSwitch(int board, bool on) {
   }
 }
 
+void RunControlGUI::requestFersTriggerSetEnabled(bool enabled) {
+  if (!m_rc) {
+    return;
+  }
+
+  const auto map_conn_status = m_rc->GetActiveConnectionStatusMap();
+  int requested = 0;
+  int found_fers = 0;
+  for (const auto &conn_status : map_conn_status) {
+    if (!conn_status.first || !conn_status.second ||
+        conn_status.first->GetType() != "Producer") {
+      continue;
+    }
+    const QString producer =
+        QString::fromStdString(conn_status.first->GetName());
+    if (!producer.startsWith("my_fers")) {
+      continue;
+    }
+    ++found_fers;
+    m_rc->SendUserCommand("FERS_SET_TRIGGER_ENABLED",
+                          enabled ? "1" : "0", conn_status.first);
+    ++requested;
+  }
+
+  if (requested == 0) {
+    EUDAQ_INFO("FERS accepted triggers will start "
+               + std::string(enabled ? "ENABLED" : "DISABLED")
+               + "; no FERS producer is connected yet");
+  } else {
+    EUDAQ_INFO("Requested FERS accepted triggers "
+               + std::string(enabled ? "ENABLED" : "DISABLED")
+               + " for " + std::to_string(requested) + " producer(s)");
+  }
+
+  if (found_fers == 0) {
+    return;
+  }
+}
+
+void RunControlGUI::applyFersTriggerStartStateToRunConfig() {
+  if (!m_rc || !chkFersTriggerEnabled) {
+    return;
+  }
+  auto conf = std::const_pointer_cast<eudaq::Configuration>(
+      m_rc->GetConfiguration());
+  if (!conf) {
+    return;
+  }
+
+  const QString cur_section =
+      QString::fromStdString(conf->GetCurrentSectionName());
+  const std::string enabled = chkFersTriggerEnabled->isChecked() ? "1" : "0";
+  for (const auto &conn : m_rc->GetActiveConnections()) {
+    if (!conn || conn->GetType() != "Producer") {
+      continue;
+    }
+    const QString producer = QString::fromStdString(conn->GetName());
+    if (!producer.startsWith("my_fers")) {
+      continue;
+    }
+    const std::string section = conn->GetType() + "." + conn->GetName();
+    if (!conf->HasSection(section)) {
+      continue;
+    }
+    conf->SetSection(section);
+    conf->SetString("FERS_TRIGGER_ENABLED_AT_START", enabled);
+  }
+  if (!cur_section.isEmpty()) {
+    conf->SetSection(cur_section.toStdString());
+  }
+}
+
+void RunControlGUI::requestFersT0T1OutDisableAtStop(bool enabled) {
+  if (!m_rc) {
+    return;
+  }
+
+  const auto map_conn_status = m_rc->GetActiveConnectionStatusMap();
+  int requested = 0;
+  for (const auto &conn_status : map_conn_status) {
+    if (!conn_status.first || !conn_status.second ||
+        conn_status.first->GetType() != "Producer") {
+      continue;
+    }
+    const QString producer =
+        QString::fromStdString(conn_status.first->GetName());
+    if (!producer.startsWith("my_fers")) {
+      continue;
+    }
+    m_rc->SendUserCommand("FERS_SET_T0T1_OUT_DISABLE_AT_STOP",
+                          enabled ? "1" : "0", conn_status.first);
+    ++requested;
+  }
+
+  if (requested == 0) {
+    EUDAQ_INFO("FERS T0/T1-out stop disable is "
+               + std::string(enabled ? "ENABLED" : "DISABLED")
+               + "; no FERS producer is connected yet");
+  } else {
+    EUDAQ_INFO("Requested FERS T0/T1-out stop disable "
+               + std::string(enabled ? "ENABLED" : "DISABLED")
+               + " for " + std::to_string(requested) + " producer(s)");
+  }
+}
+
+void RunControlGUI::applyFersT0T1OutDisableAtStopToRunConfig() {
+  if (!m_rc || !chkFersT0T1OutDisableAtStop) {
+    return;
+  }
+  auto conf = std::const_pointer_cast<eudaq::Configuration>(
+      m_rc->GetConfiguration());
+  if (!conf) {
+    return;
+  }
+
+  const QString cur_section =
+      QString::fromStdString(conf->GetCurrentSectionName());
+  const std::string enabled =
+      chkFersT0T1OutDisableAtStop->isChecked() ? "1" : "0";
+  for (const auto &conn : m_rc->GetActiveConnections()) {
+    if (!conn || conn->GetType() != "Producer") {
+      continue;
+    }
+    const QString producer = QString::fromStdString(conn->GetName());
+    if (!producer.startsWith("my_fers")) {
+      continue;
+    }
+    const std::string section = conn->GetType() + "." + conn->GetName();
+    if (!conf->HasSection(section)) {
+      continue;
+    }
+    conf->SetSection(section);
+    conf->SetString("FERS_DISABLE_T0_ON_STOP", enabled);
+    conf->SetString("FERS_DISABLE_T1_ON_STOP", enabled);
+  }
+  if (!cur_section.isEmpty()) {
+    conf->SetSection(cur_section.toStdString());
+  }
+}
+
 void RunControlGUI::on_btnInit_clicked(){
   showOperationState("Initiating", "purple");
   QString fers_config_path;
@@ -356,6 +560,7 @@ void RunControlGUI::on_btnInit_clicked(){
     }
     drs_config_path = m_drs_tab->configPath();
   }
+  syncDeviceBoardCounts();
   QString conf_template_path;
   if (m_conf_tab) {
     if (!m_conf_tab->saveTemplate()) {
@@ -365,12 +570,15 @@ void RunControlGUI::on_btnInit_clicked(){
     conf_template_path = m_conf_tab->templatePath();
     txtConfigFileName->setText(conf_template_path);
   }
-  if(m_device_tab &&
-     !m_device_tab->prepareForInit(m_rc.get(), txtInitFileName, txtConfigFileName,
-                                   conf_template_path, fers_config_path,
-                                   drs_config_path)) {
-    updateInfos();
-    return;
+  if (m_device_tab) {
+    m_device_tab->setFersT0T1OutDisableAtStop(
+        chkFersT0T1OutDisableAtStop->isChecked());
+    if (!m_device_tab->prepareForInit(
+            m_rc.get(), txtInitFileName, txtConfigFileName,
+            conf_template_path, fers_config_path, drs_config_path)) {
+      updateInfos();
+      return;
+    }
   }
   std::string settings = txtInitFileName->text().toStdString();
   if(!checkFile(QString::fromStdString(settings),QString::fromStdString("init file"))) {
@@ -421,6 +629,7 @@ void RunControlGUI::on_btnConfig_clicked(){
     }
     drs_config_path = m_drs_tab->configPath();
   }
+  syncDeviceBoardCounts();
   QString conf_template_path;
   if (m_conf_tab) {
     if (!m_conf_tab->saveTemplate()) {
@@ -429,12 +638,15 @@ void RunControlGUI::on_btnConfig_clicked(){
     }
     conf_template_path = m_conf_tab->templatePath();
   }
-  if(m_device_tab &&
-     !m_device_tab->prepareForConfig(txtInitFileName, txtConfigFileName,
-                                     conf_template_path, fers_config_path,
-                                     drs_config_path)) {
-    updateInfos();
-    return;
+  if (m_device_tab) {
+    m_device_tab->setFersT0T1OutDisableAtStop(
+        chkFersT0T1OutDisableAtStop->isChecked());
+    if (!m_device_tab->prepareForConfig(
+            txtInitFileName, txtConfigFileName, conf_template_path,
+            fers_config_path, drs_config_path)) {
+      updateInfos();
+      return;
+    }
   }
 
   std::string settings = txtConfigFileName->text().toStdString();
@@ -452,6 +664,7 @@ void RunControlGUI::on_btnConfig_clicked(){
   }
   if(m_rc){
     m_rc->ReadConfigureFile(settings);
+    applyFersT0T1OutDisableAtStopToRunConfig();
     applyDrsPayloadModeToRunConfig();
     applyEventBuildModeToRunConfig();
     applyOutputPathToRunConfig();
@@ -511,9 +724,14 @@ void RunControlGUI::on_btnStart_clicked(){
   if(!applyManualRunNumber(false))
     return;
   applyEventBuildModeToRunConfig();
+  applyFersTriggerStartStateToRunConfig();
+  applyFersT0T1OutDisableAtStopToRunConfig();
   applyOutputPathToInitConfig();
   applyOutputPathToRunConfig();
   refreshConfiguredOutputTargets();
+  requestFersTriggerSetEnabled(chkFersTriggerEnabled->isChecked());
+  requestFersT0T1OutDisableAtStop(
+      chkFersT0T1OutDisableAtStop->isChecked());
   if(m_save_config_at_run_start)
     store_config();
   if(m_rc)
@@ -526,6 +744,26 @@ void RunControlGUI::on_btnSetRunNumber_clicked(){
 
 void RunControlGUI::on_txtNextRunNumber_returnPressed(){
   applyManualRunNumber(true);
+}
+
+void RunControlGUI::on_chkFersTriggerEnabled_toggled(bool checked) {
+  QSettings settings("Calvision", "coDAQ");
+  settings.beginGroup("euRun2");
+  settings.setValue("fersTriggerEnabled", checked);
+  settings.endGroup();
+  requestFersTriggerSetEnabled(checked);
+}
+
+void RunControlGUI::on_chkFersT0T1OutDisableAtStop_toggled(bool checked) {
+  QSettings settings("Calvision", "coDAQ");
+  settings.beginGroup("euRun2");
+  settings.setValue("fersT0T1OutDisableAtStop", checked);
+  settings.endGroup();
+  if (m_device_tab) {
+    m_device_tab->setFersT0T1OutDisableAtStop(checked);
+  }
+  applyFersT0T1OutDisableAtStopToRunConfig();
+  requestFersT0T1OutDisableAtStop(checked);
 }
 
 void RunControlGUI::on_btnStop_clicked() {
@@ -558,14 +796,8 @@ void RunControlGUI::on_btnLoadDataPath_clicked() {
 }
 
 void RunControlGUI::DisplayTimer(){
-  auto state = updateInfos();
+  updateInfos();
   updateStatusDisplay();
-  if(state == eudaq::Status::STATE_RUNNING)
-      updateProgressBar();
-
-  if(!m_scan.scanIsTimeBased()&& m_scan_active == true)
-      if(checkEventsInStep())
-          nextStep();
 }
 
 eudaq::Status::State RunControlGUI::updateInfos(){
@@ -620,6 +852,7 @@ eudaq::Status::State RunControlGUI::updateInfos(){
     QString fers_histogram_path;
     if (m_device_tab) {
       QMap<QString, CalvisionDeviceTab::FersReadback> fers_readbacks;
+      QMap<QString, CalvisionDeviceTab::DrsReadback> drs_readbacks;
       std::map<int, CalvisionFersTab::HvReadback> fers_hv_readbacks;
       for (auto &conn_status : map_conn_status) {
         if (!conn_status.first || !conn_status.second ||
@@ -628,49 +861,61 @@ eudaq::Status::State RunControlGUI::updateInfos(){
         }
         const QString producer =
             QString::fromStdString(conn_status.first->GetName());
-        if (!producer.startsWith("my_fers")) {
-          continue;
-        }
-        have_fers_producer = true;
-        bool producer_index_ok = false;
-        const int producer_index =
-            producer.mid(QString("my_fers").size()).toInt(&producer_index_ok);
-
         const auto tags = conn_status.second->GetTags();
         auto get_tag = [&tags](const std::string &key) -> QString {
           const auto it = tags.find(key);
           return it == tags.end() ? QString() : QString::fromStdString(it->second);
         };
 
-        CalvisionDeviceTab::FersReadback readback;
-        readback.pid = get_tag("FERS_BRD0_PID");
-        readback.model = get_tag("FERS_BRD0_MODEL");
-        readback.fpga_fw = get_tag("FERS_BRD0_FPGA_FW_REV");
-        readback.uc_fw = get_tag("FERS_BRD0_UC_FW_REV");
-        readback.summary = get_tag("FERS_INFO");
-        if (!readback.pid.isEmpty() || !readback.model.isEmpty() ||
-            !readback.fpga_fw.isEmpty() || !readback.uc_fw.isEmpty() ||
-            !readback.summary.isEmpty()) {
-          fers_readbacks.insert(producer, readback);
-        }
-        if (producer_index_ok && producer_index >= 0) {
-          CalvisionFersTab::HvReadback hv;
-          hv.hv_set = get_tag("FERS_BRD0_HV_SET_V");
-          hv.vmon = get_tag("FERS_BRD0_HV_VMON");
-          hv.imon = get_tag("FERS_BRD0_HV_IMON");
-          hv.det_temp = get_tag("FERS_BRD0_TEMP_DET");
-          hv.fpga_temp = get_tag("FERS_BRD0_TEMP_FPGA");
-          hv.board_temp = get_tag("FERS_BRD0_TEMP_BRD");
-          hv.status = get_tag("FERS_BRD0_HV_STATUS");
-          if (!hv.hv_set.isEmpty() || !hv.vmon.isEmpty() ||
-              !hv.imon.isEmpty() || !hv.det_temp.isEmpty() ||
-              !hv.fpga_temp.isEmpty() || !hv.board_temp.isEmpty() ||
-              !hv.status.isEmpty()) {
-            fers_hv_readbacks[producer_index] = hv;
+        if (producer.startsWith("my_fers")) {
+          have_fers_producer = true;
+          bool producer_index_ok = false;
+          const int producer_index =
+              producer.mid(QString("my_fers").size()).toInt(&producer_index_ok);
+
+          CalvisionDeviceTab::FersReadback readback;
+          readback.pid = get_tag("FERS_BRD0_PID");
+          readback.model = get_tag("FERS_BRD0_MODEL");
+          readback.fpga_fw = get_tag("FERS_BRD0_FPGA_FW_REV");
+          readback.uc_fw = get_tag("FERS_BRD0_UC_FW_REV");
+          readback.summary = get_tag("FERS_INFO");
+          if (!readback.pid.isEmpty() || !readback.model.isEmpty() ||
+              !readback.fpga_fw.isEmpty() || !readback.uc_fw.isEmpty() ||
+              !readback.summary.isEmpty()) {
+            fers_readbacks.insert(producer, readback);
+          }
+          if (producer_index_ok && producer_index >= 0) {
+            CalvisionFersTab::HvReadback hv;
+            hv.hv_set = get_tag("FERS_BRD0_HV_SET_V");
+            hv.vmon = get_tag("FERS_BRD0_HV_VMON");
+            hv.imon = get_tag("FERS_BRD0_HV_IMON");
+            hv.det_temp = get_tag("FERS_BRD0_TEMP_DET");
+            hv.fpga_temp = get_tag("FERS_BRD0_TEMP_FPGA");
+            hv.board_temp = get_tag("FERS_BRD0_TEMP_BRD");
+            hv.status = get_tag("FERS_BRD0_HV_STATUS");
+            if (!hv.hv_set.isEmpty() || !hv.vmon.isEmpty() ||
+                !hv.imon.isEmpty() || !hv.det_temp.isEmpty() ||
+                !hv.fpga_temp.isEmpty() || !hv.board_temp.isEmpty() ||
+                !hv.status.isEmpty()) {
+              fers_hv_readbacks[producer_index] = hv;
+            }
+          }
+        } else if (producer.startsWith("my_drs")) {
+          CalvisionDeviceTab::DrsReadback readback;
+          readback.serial = get_tag("DRS_BRD0_SERIAL");
+          readback.model = get_tag("DRS_BRD0_MODEL");
+          readback.roc_fw = get_tag("DRS_BRD0_ROC_FW_REV");
+          readback.amc_fw = get_tag("DRS_BRD0_AMC_FW_REV");
+          readback.summary = get_tag("DRS_INFO");
+          if (!readback.serial.isEmpty() || !readback.model.isEmpty() ||
+              !readback.roc_fw.isEmpty() || !readback.amc_fw.isEmpty() ||
+              !readback.summary.isEmpty()) {
+            drs_readbacks.insert(producer, readback);
           }
         }
       }
       m_device_tab->updateFersReadbacks(fers_readbacks);
+      m_device_tab->updateDrsReadbacks(drs_readbacks);
       if (m_fers_tab) {
         m_fers_tab->updateHvReadbacks(fers_hv_readbacks);
       }
@@ -716,7 +961,9 @@ eudaq::Status::State RunControlGUI::updateInfos(){
     btnStart->setEnabled(state == eudaq::Status::STATE_CONF || state == eudaq::Status::STATE_STOPPED);
     btnSetRunNumber->setEnabled(state != eudaq::Status::STATE_RUNNING);
     txtNextRunNumber->setEnabled(state != eudaq::Status::STATE_RUNNING);
-    btnStop->setEnabled(state == eudaq::Status::STATE_RUNNING && !m_scan_active);
+    chkFersTriggerEnabled->setEnabled(true);
+    chkFersT0T1OutDisableAtStop->setEnabled(true);
+    btnStop->setEnabled(state == eudaq::Status::STATE_RUNNING);
     btnReset->setEnabled(state != eudaq::Status::STATE_RUNNING);
     btnTerminate->setEnabled(state != eudaq::Status::STATE_RUNNING);
 
@@ -755,29 +1002,28 @@ void RunControlGUI::closeEvent(QCloseEvent *event) {
     event->ignore();
   } else {
     m_timer_display.stop();
-    m_scanningTimer.stop();
-    m_scan_active = false;
-    m_scan_interrupt_received = true;
 
     QSettings settings("Calvision", "coDAQ");
     settings.beginGroup("euRun2");
     if(m_rc)
       settings.setValue("runnumber", m_rc->GetRunN());
     else
-      settings.setValue("runnumber", m_run_n_qsettings);
+    settings.setValue("runnumber", m_run_n_qsettings);
     settings.setValue("size", size());
     settings.setValue("pos", pos());
-    settings.setValue("lastScanFile", txtScanFile->text());
     settings.setValue("lastDataPath", txtDataPath->text());
     settings.setValue("drsPayloadMode", comboDrsPayloadMode->currentData().toString());
     settings.setValue("eventBuildMode", comboEventBuildMode->currentData().toString());
+    settings.setValue("fersTriggerEnabled", chkFersTriggerEnabled->isChecked());
+    settings.setValue("fersT0T1OutDisableAtStop",
+                      chkFersT0T1OutDisableAtStop->isChecked());
     settings.setValue("successexit", 1);
     settings.endGroup();
     if (m_device_tab) {
       m_device_tab->saveSettings();
     }
     if (m_conf_tab) {
-      m_conf_tab->saveSettings();
+      m_conf_tab->saveTemplate();
     }
     if (m_fers_tab) {
       m_fers_tab->saveConfig();
@@ -893,6 +1139,8 @@ bool RunControlGUI::loadConfigFile() {
   }
   if(m_rc){
     m_rc->ReadConfigureFile(settings);
+    applyFersT0T1OutDisableAtStopToRunConfig();
+    applyDrsPayloadModeToRunConfig();
   }
   return true;
 }
@@ -1060,210 +1308,6 @@ bool RunControlGUI::checkFile(QString file, QString usecase)
         return true;
 }
 
-/**
- * @brief RunControlGUI::on_btn_LoadScanFile_clicked
- * @abstract push Button to open file dialog to select the scan configuration
- * file.
- * @group Scanning utils, RunControlGUI
- */
-void RunControlGUI::on_btn_LoadScanFile_clicked()
-{
-    QString usedpath =QFileInfo(txtScanFile->text()).path();
-    QString filename =QFileDialog::getOpenFileName(this, tr("Open File"),
-                           usedpath,
-                           tr("*.scan (*.scan)"));
-    if (!filename.isNull()){
-      txtScanFile->setText(filename);
-    }
-
-}
-
-/**
- * @brief RunControlGUI::on_btnStartScan_clicked
- * @abstract Button to control the scanning procedure. Does not implement any real
- * functionality, only changes status bools and texts
- *
- */
-void RunControlGUI::on_btnStartScan_clicked()
-{
-   if(m_scan_active == true){
-       QMessageBox::StandardButton reply;
-       reply = QMessageBox::question(NULL,"Interrupt Scan","Do you want to stop immediately?\n Hitting no will stop after finishing the current step",
-                                     QMessageBox::Yes|QMessageBox::No|QMessageBox::Abort);
-       if(reply==QMessageBox::Yes) {
-           m_scan_active = false;
-           m_scanningTimer.stop();
-           nextStep();
-           return;
-       } else if(reply==QMessageBox::Abort) {
-           m_scan_active = true;
-           btnStartScan->setText("Interrupt scan");
-       } else if(reply==QMessageBox::No) {
-           m_scan_interrupt_received = true;
-           btnStartScan->setText("Scan stops after current step");
-       }
-   } else {
-       if(!readScanConfig())
-          return;
-       m_scan_active = true;
-       m_scan_interrupt_received = false;
-       EUDAQ_INFO("STARTING SCAN");
-       btnStartScan->setText("Interrupt Scan");
-       nextStep();
-   return;
-   }
-}
-
-/**
- * @brief RunControlGUI::prepareAndStartStep
- * @abstract stop the data taking, update the configuration and start a new run
- * @return Returns true if step has been successfull
- */
-void RunControlGUI::nextStep()
-{
-    if(!m_scan_active){
-        btnStartScan->setText("Start scan");
-        std::cout << "Stopping scan" << std::endl;
-        m_scan_interrupt_received = false;
-        m_scanningTimer.stop();
-        if(!allConnectionsInState(eudaq::Status::STATE_STOPPED))
-            on_btnStop_clicked();
-        return;
-    }
-    if(m_scan.currentStep()!=0)
-        on_btnStop_clicked();
-    std::string conf = m_scan.nextConfig();
-    EUDAQ_USER("Next file ("+std::to_string(m_scan.currentStep())+"): "+conf );
-    if(m_scan_interrupt_received ==false && m_scan_active==true && conf !="finished") {
-        std::cout << "Next step" << std::endl;
-        txtConfigFileName->setText(QString(conf.c_str()));
-        QCoreApplication::processEvents();
-        while((!allConnectionsInState(eudaq::Status::STATE_STOPPED) && m_scan.scanHasbeenStarted())
-              ||(!allConnectionsInState(eudaq::Status::STATE_CONF) && !m_scan_active)){
-            updateInfos();
-            QCoreApplication::processEvents();
-            std::this_thread::sleep_for (std::chrono::seconds(1));
-            std::cout << "Waiting until all components are stopped"<<std::endl;
-        }
-
-        updateInfos();
-        std::this_thread::sleep_for (std::chrono::seconds(3));
-        on_btnConfig_clicked();
-        while(!allConnectionsInState(eudaq::Status::STATE_CONF) && m_scan_active){
-            updateInfos();
-            QCoreApplication::processEvents();
-            std::this_thread::sleep_for (std::chrono::seconds(1));
-            std::cout << "Waiting until all components are (re)configured"<<std::endl;
-        }
-        updateInfos();
-        std::cout << "Ready for next step"<<std::endl;
-
-        on_btnStart_clicked();
-        while(!allConnectionsInState(eudaq::Status::STATE_RUNNING)){
-            updateInfos();
-            QCoreApplication::processEvents();
-            std::this_thread::sleep_for (std::chrono::seconds(1));
-            std::cout << "Waiting until all components are running"<<std::endl;
-
-        }
-        std::this_thread::sleep_for(std::chrono::seconds(2));
-        updateInfos();
-
-        if(m_scan.scanIsTimeBased())
-        {
-            m_scanningTimer.start(1000*m_scan.timePerStep());
-            EUDAQ_USER("Time based scan next step");}
-        else {
-            EUDAQ_USER("Event based scan next step");
-        }
-        // stop the scan here
-    } else {
-        btnStartScan->setText("Start scan");
-        m_scan_active = false;
-        m_scan_interrupt_received = false;
-        m_scanningTimer.stop();
-
-    }
-    m_scan.scanStarted();
-    return;
-}
-/**
- * @brief RunControlGUI::allConnectionsInState
- * @param state to be checked
- * @return true if all connections are in state, false otherwise
- */
-bool RunControlGUI::allConnectionsInState(eudaq::Status::State state){
-    std::map<eudaq::ConnectionSPC, eudaq::StatusSPC> map_conn_status;
-    if(m_rc)
-      map_conn_status= m_rc->GetActiveConnectionStatusMap();
-    else
-        return false;
-    for(auto &conn_status: map_conn_status){
-        if(!conn_status.second)
-            continue;
-        auto state_conn = conn_status.second->GetState();
-
-        if(state_conn == eudaq::Status::STATE_ERROR)
-        {
-            EUDAQ_ERROR("Automatical config failed - retry...");
-            // private reset here....
-            m_rc->ResetSingleConnection(conn_status.first);
-            if( state <= eudaq::Status::STATE_UNCONF && conn_status.second->GetState() == eudaq::Status::STATE_UNINIT)
-                m_rc->InitialiseSingleConnection(conn_status.first);
-            if(state <= eudaq::Status::STATE_CONF && (conn_status.second->GetState() == eudaq::Status::STATE_UNCONF))
-                m_rc->ConfigureSingleConnection(conn_status.first);
-            return false;
-
-        }
-        if((int)state_conn != (int)state)
-            return false;
-    }
-    return true;
-}
-
-/**
- * @brief RunControlGUI::readScanConfig
- * @abstract Read the scan config file and prepare all parameters
- * @return true if sucessfull
- */
-bool RunControlGUI::readScanConfig(){
-    m_scan.reset();
-    return m_scan.setupScan(txtConfigFileName->text().toStdString(),txtScanFile->text().toStdString());
-}
-/**
- * @brief RunControlGUI::checkEventsInStep
- * @abstract check if the reuqested number of events for a certain step is recorded
- * @return true if reached/surpassed, false otherwise
- */
-bool RunControlGUI::checkEventsInStep(){
-    int events = getEventsCurrent();
-    return ( (events > 0 ? events : (m_scan.eventsPerStep()-2))>m_scan.eventsPerStep());
-}
-
-/**
- * @brief RunControlGUI::getEventsCurrent
- * @return Number of events in current step of scans
- */
-
-int RunControlGUI::getEventsCurrent(){
-    std::map<eudaq::ConnectionSPC, eudaq::StatusSPC> map_conn_status;
-    if(m_scan.scanIsTimeBased())
-        return m_scan.eventsPerStep()+1;
-    if(m_rc)
-        map_conn_status= m_rc->GetActiveConnectionStatusMap();
-    else
-        return -2;
-    for(auto conn : map_conn_status) {
-        if((conn.first->GetType()+"."+conn.first->GetName())==m_scan.currentCountingComponent()){
-            auto tags = conn.second->GetTags();
-            for(auto &tag: tags)
-                if(tag.first=="EventN")
-                    return std::stoi(tag.second);
-        }
-    }
-    return -1;
-}
-
 void RunControlGUI::store_config()
 {
     if(!m_rc)
@@ -1272,25 +1316,62 @@ void RunControlGUI::store_config()
     QString run_dir = getRunDirectory(run_n);
     ensureDirectoryExists(run_dir);
     QString run_tag = QString::fromStdString(eudaq::to_string(run_n, 3));
+
+    eudaq::ConfigurationSPC run_conf = m_rc->GetConfiguration();
+    if (run_conf) {
+      const std::string original_section = run_conf->GetCurrentSectionName();
+      for (const auto &conn : m_rc->GetActiveConnections()) {
+        if (!conn || conn->GetType() != "Producer") {
+          continue;
+        }
+        const std::string section = conn->GetType() + "." + conn->GetName();
+        if (!run_conf->HasSection(section)) {
+          continue;
+        }
+        run_conf->SetSection(section);
+
+        QString family;
+        std::string config_key;
+        std::string lower_name = conn->GetName();
+        std::transform(lower_name.begin(), lower_name.end(), lower_name.begin(),
+                       [](unsigned char ch) {
+                         return static_cast<char>(std::tolower(ch));
+                       });
+        if (lower_name.find("drs") != std::string::npos) {
+          family = "drs";
+          config_key = "DRS_CONF_FILE";
+        } else if (lower_name.find("fers") != std::string::npos) {
+          family = "fers";
+          config_key = "FERS_CONF_FILE";
+        } else {
+          continue;
+        }
+
+        const QString source_path = QString::fromStdString(
+            run_conf->Get(config_key, std::string())).trimmed();
+        if (source_path.isEmpty()) {
+          EUDAQ_THROW("Missing " + config_key + " for active producer "
+                      + conn->GetName());
+        }
+        const QString destination_path = QDir(run_dir).filePath(
+            hardwareConfigArchiveName(
+                QString::fromStdString(conn->GetName()), family));
+        copyHardwareConfig(source_path, destination_path);
+        EUDAQ_INFO("Archived " + family.toStdString()
+                   + " hardware configuration for " + conn->GetName()
+                   + " from " + source_path.toStdString()
+                   + " to " + destination_path.toStdString());
+      }
+      if (!original_section.empty()) {
+        run_conf->SetSection(original_section);
+      }
+    }
+
     saveConfigurationSnapshot(QDir(run_dir).filePath("init_run" + run_tag + ".ini"),
                               m_rc->GetInitConfiguration());
     saveConfigurationSnapshot(QDir(run_dir).filePath("config_run" + run_tag + ".conf"),
-                              m_rc->GetConfiguration());
+                              run_conf);
 }
-
-void RunControlGUI::updateProgressBar(){
-    double scanProgress = 0;
-    if(m_scan_active){
-        scanProgress = ((m_scan.currentStep()-1)%m_scan.nSteps())/double(std::max(1,m_scan.nSteps()))*100;
-    if(m_scan.scanIsTimeBased())
-        scanProgress+= ((m_scanningTimer.interval()-m_scanningTimer.remainingTime())/double(std::max(1,m_scanningTimer.interval())) *100./std::max(1,m_scan.nSteps()));
-    else
-        scanProgress += getEventsCurrent()/double(m_scan.eventsPerStep())*100./std::max(1,m_scan.nSteps());
-    }
-    progressBar_scan->setValue(scanProgress);
-
-}
-
 
 void RunControlGUI::on_checkBox_stateChanged(int arg1)
 {
@@ -1443,7 +1524,6 @@ void RunControlGUI::applyDrsPayloadModeToRunConfig() {
   if (mode.isEmpty()) {
     mode = "decoded";
   }
-
   const QString cur_section = QString::fromStdString(conf->GetCurrentSectionName());
   auto active_connections = m_rc->GetActiveConnections();
   for (const auto &conn : active_connections) {
@@ -1463,6 +1543,7 @@ void RunControlGUI::applyDrsPayloadModeToRunConfig() {
     }
     conf->SetSection(section);
     conf->SetString("DRS_PAYLOAD_MODE", mode.toStdString());
+    conf->SetString("DRS_BASELINE_CORR", "1");
   }
   if (!cur_section.isEmpty()) {
     conf->SetSection(cur_section.toStdString());
