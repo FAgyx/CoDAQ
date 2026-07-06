@@ -222,7 +222,7 @@
          </property>
        </widget>
       </item>
-       <item row="3" column="2">
+       <item row="8" column="0" colspan="2">
         <widget class="QCheckBox" name="chkFersTriggerEnabled">
          <property name="toolTip">
           <string>Checked: FERS accepted triggers are enabled. Uncheck before Start to begin the run with the FERS trigger mask at zero; toggle during a run to enable or disable accepted triggers without stopping readout.</string>
@@ -235,7 +235,7 @@
          </property>
         </widget>
        </item>
-       <item row="3" column="4">
+       <item row="8" column="2" colspan="3">
         <widget class="QCheckBox" name="chkFersT0T1OutDisableAtStop">
          <property name="toolTip">
           <string>Checked: when Stop is clicked, each FERS producer writes both T0-Out and T1-Out routing to ZERO before stopping hardware acquisition. The configured T0/T1 routing is restored automatically at the next Start.</string>
