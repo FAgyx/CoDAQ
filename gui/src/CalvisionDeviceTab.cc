@@ -56,17 +56,16 @@ constexpr int kFersColumnCount = 10;
 
 constexpr int kDrsColEnabled = 0;
 constexpr int kDrsColProducer = 1;
-constexpr int kDrsColSerial = 2;
+constexpr int kDrsColDigitizerSerial = 2;
 constexpr int kDrsColLinkType = 3;
-constexpr int kDrsColLinkNum = 4;
-constexpr int kDrsColA4818Serial = 5;
-constexpr int kDrsColNode = 6;
-constexpr int kDrsColBoardOffset = 7;
-constexpr int kDrsColReadSerial = 8;
-constexpr int kDrsColReadModel = 9;
-constexpr int kDrsColReadRoc = 10;
-constexpr int kDrsColReadAmc = 11;
-constexpr int kDrsColumnCount = 12;
+constexpr int kDrsColLinkId = 4;
+constexpr int kDrsColNode = 5;
+constexpr int kDrsColBoardOffset = 6;
+constexpr int kDrsColReadSerial = 7;
+constexpr int kDrsColReadModel = 8;
+constexpr int kDrsColReadRoc = 9;
+constexpr int kDrsColReadAmc = 10;
+constexpr int kDrsColumnCount = 11;
 
 QString configQuote(QString value) {
   value.replace("\\", "\\\\");
@@ -143,18 +142,27 @@ QString drsLinkType(const QTableWidget *table, int row) {
 
 void updateDrsLinkInputs(QTableWidget *table, int row) {
   const bool a4818 = drsLinkType(table, row) == "A4818";
-  auto serial_item = table->item(row, kDrsColA4818Serial);
-  if (!serial_item) {
-    return;
+  if (auto digitizer_serial = table->item(row, kDrsColDigitizerSerial)) {
+    digitizer_serial->setToolTip(
+        "Expected serial number of the digitizer connected directly or through A4818.");
   }
-  Qt::ItemFlags flags = Qt::ItemIsSelectable | Qt::ItemIsEditable;
-  if (a4818) {
-    flags |= Qt::ItemIsEnabled;
+  if (auto link_id = table->item(row, kDrsColLinkId)) {
+    link_id->setToolTip(
+        a4818
+            ? "Required A4818 adapter PID (for example 64728). This is not the digitizer serial number."
+            : "Direct-USB digitizer link number (usually 0, 1, ...). This is not a serial number.");
   }
-  serial_item->setFlags(flags);
-  serial_item->setToolTip(
-      a4818 ? "Expected A4818 adapter serial number; blank disables the check."
-            : "Used only when Link Type is A4818.");
+  if (auto node = table->item(row, kDrsColNode)) {
+    Qt::ItemFlags flags = Qt::ItemIsSelectable | Qt::ItemIsEditable;
+    if (a4818) {
+      flags |= Qt::ItemIsEnabled;
+    }
+    node->setFlags(flags);
+    node->setToolTip(
+        a4818
+            ? "Digitizer position on the A4818 CONET daisy chain; use 0 for the first board."
+            : "Used only for A4818 connections; direct USB always uses node 0.");
+  }
 }
 
 QString fersLinkType(const QTableWidget *table, int row) {
@@ -881,16 +889,30 @@ void CalvisionDeviceTab::setupUi() {
   drs_buttons->addWidget(delete_drs_button);
   layout->addLayout(drs_buttons);
 
+  QLabel *drs_connection_help = new QLabel(
+      "DRS identity: Digitizer SN identifies the digitizer. For A4818, enter "
+      "the adapter PID under USB Link # / A4818 PID and select its CONET node.",
+      this);
+  drs_connection_help->setWordWrap(true);
+  layout->addWidget(drs_connection_help);
+
   m_drs_table = new QTableWidget(this);
   m_drs_table->setColumnCount(kDrsColumnCount);
   m_drs_table->setHorizontalHeaderLabels(
-      {"Enabled", "Producer", "Serial", "Link Type", "Link Num/PID",
-       "A4818 Serial", "Node", "Board Offset", "Read SN", "Model",
-       "ROC FW", "AMC FW"});
-  if (auto item =
-          m_drs_table->horizontalHeaderItem(kDrsColA4818Serial)) {
+      {"Enabled", "Producer", "Digitizer SN", "Link Type",
+       "USB Link # / A4818 PID", "CONET Node", "Board Offset",
+       "Read Digitizer SN", "Model", "ROC FW", "AMC FW"});
+  if (auto item = m_drs_table->horizontalHeaderItem(kDrsColDigitizerSerial)) {
     item->setToolTip(
-        "Expected adapter serial, used only for A4818 connections.");
+        "Expected serial number of the digitizer, not the A4818 adapter PID.");
+  }
+  if (auto item = m_drs_table->horizontalHeaderItem(kDrsColLinkId)) {
+    item->setToolTip(
+        "For direct USB, enter the link number. For A4818, enter the adapter PID.");
+  }
+  if (auto item = m_drs_table->horizontalHeaderItem(kDrsColNode)) {
+    item->setToolTip(
+        "A4818 CONET daisy-chain position; the first connected digitizer is node 0.");
   }
   m_drs_table->horizontalHeader()->setStretchLastSection(true);
   m_drs_table->verticalHeader()->setVisible(false);
@@ -1020,8 +1042,8 @@ void CalvisionDeviceTab::resizeDrsRows(int rows) {
     if (auto item = m_drs_table->item(row, kDrsColProducer)) {
       item->setFlags(item->flags() & ~Qt::ItemIsEditable);
     }
-    if (!m_drs_table->item(row, kDrsColSerial)) {
-      setTableText(m_drs_table, row, kDrsColSerial,
+    if (!m_drs_table->item(row, kDrsColDigitizerSerial)) {
+      setTableText(m_drs_table, row, kDrsColDigitizerSerial,
                    QString::number(defaultDrsSerial(row)));
     }
     if (!m_drs_table->cellWidget(row, kDrsColLinkType)) {
@@ -1037,11 +1059,8 @@ void CalvisionDeviceTab::resizeDrsRows(int rows) {
                 saveSettings();
               });
     }
-    if (!m_drs_table->item(row, kDrsColLinkNum)) {
-      setTableText(m_drs_table, row, kDrsColLinkNum, QString::number(row));
-    }
-    if (!m_drs_table->item(row, kDrsColA4818Serial)) {
-      setTableText(m_drs_table, row, kDrsColA4818Serial, "");
+    if (!m_drs_table->item(row, kDrsColLinkId)) {
+      setTableText(m_drs_table, row, kDrsColLinkId, QString::number(row));
     }
     if (!m_drs_table->item(row, kDrsColNode)) {
       setTableText(m_drs_table, row, kDrsColNode, QString::number(row));
@@ -1114,7 +1133,7 @@ void CalvisionDeviceTab::loadSettings() {
     settings.setArrayIndex(row);
     setTableChecked(m_drs_table, row, kDrsColEnabled,
                     settings.value("enabled", true).toBool());
-    setTableText(m_drs_table, row, kDrsColSerial,
+    setTableText(m_drs_table, row, kDrsColDigitizerSerial,
                  settings.value("serial", defaultDrsSerial(row)).toString());
     if (auto combo = qobject_cast<QComboBox*>(
             m_drs_table->cellWidget(row, kDrsColLinkType))) {
@@ -1122,10 +1141,19 @@ void CalvisionDeviceTab::loadSettings() {
                                   Qt::MatchFixedString);
       combo->setCurrentIndex(index >= 0 ? index : 0);
     }
-    setTableText(m_drs_table, row, kDrsColLinkNum,
-                 settings.value("linkNum", row).toString());
-    setTableText(m_drs_table, row, kDrsColA4818Serial,
-                 settings.value("a4818Serial", "").toString());
+    QString link_id = settings.value("linkNum", row).toString().trimmed();
+    const QString legacy_a4818_serial =
+        settings.value("a4818Serial", "").toString().trimmed();
+    if (drsLinkType(m_drs_table, row) == "A4818" &&
+        !legacy_a4818_serial.isEmpty() &&
+        (link_id.isEmpty() || link_id == QString::number(row))) {
+      // Older versions exposed a separate adapter-serial field. In practice
+      // CAEN identifies an A4818 connection by its PID, and users commonly
+      // entered that PID in the old field while leaving the link at its
+      // row-number default. Preserve those settings by moving it to Link ID.
+      link_id = legacy_a4818_serial;
+    }
+    setTableText(m_drs_table, row, kDrsColLinkId, link_id);
     setTableText(m_drs_table, row, kDrsColNode,
                  settings.value("node", row).toString());
     setTableText(m_drs_table, row, kDrsColBoardOffset,
@@ -1171,11 +1199,11 @@ void CalvisionDeviceTab::saveSettings() const {
   for (int row = 0; row < m_drs_table->rowCount(); ++row) {
     settings.setArrayIndex(row);
     settings.setValue("enabled", drsRowEnabled(row));
-    settings.setValue("serial", tableText(m_drs_table, row, kDrsColSerial));
+    settings.setValue("serial",
+                      tableText(m_drs_table, row, kDrsColDigitizerSerial));
     settings.setValue("linkType", drsLinkType(m_drs_table, row));
-    settings.setValue("linkNum", tableText(m_drs_table, row, kDrsColLinkNum));
-    settings.setValue("a4818Serial",
-                      tableText(m_drs_table, row, kDrsColA4818Serial));
+    settings.setValue("linkNum", tableText(m_drs_table, row, kDrsColLinkId));
+    settings.remove("a4818Serial");
     settings.setValue("node", tableText(m_drs_table, row, kDrsColNode));
     settings.setValue("boardOffset",
                       tableText(m_drs_table, row, kDrsColBoardOffset));
@@ -1348,15 +1376,20 @@ bool CalvisionDeviceTab::writeGeneratedFiles(const QString &conf_template_path,
 
   for (int row : drs_rows) {
     const QString name = QString("my_drs%1").arg(row);
-    const int serial =
-        tableInt(m_drs_table, row, kDrsColSerial, defaultDrsSerial(row));
+    const int serial = tableInt(m_drs_table, row, kDrsColDigitizerSerial,
+                                defaultDrsSerial(row));
     const QString link_type = drsLinkType(m_drs_table, row);
-    const int link_num = tableInt(m_drs_table, row, kDrsColLinkNum, row);
-    const int a4818_serial =
-        tableInt(m_drs_table, row, kDrsColA4818Serial, -1);
+    const int link_num = tableInt(m_drs_table, row, kDrsColLinkId, row);
     const int node = tableInt(m_drs_table, row, kDrsColNode, row);
     const int board_offset =
         tableInt(m_drs_table, row, kDrsColBoardOffset, row);
+    if (link_type == "A4818" && link_num <= 0) {
+      QMessageBox::warning(
+          nullptr, "Devices",
+          name + " requires the A4818 adapter PID in "
+                 "USB Link # / A4818 PID (not the digitizer serial number).");
+      return false;
+    }
     QString drs_conf_file = "config/drs/WaveDumpConfig_X742.txt";
     if (!drs_config_path.trimmed().isEmpty()) {
       drs_conf_file = base + QString("_drs%1.txt").arg(row);
@@ -1377,7 +1410,6 @@ bool CalvisionDeviceTab::writeGeneratedFiles(const QString &conf_template_path,
     ini_out << "DRS_ENABLED = 1\n";
     ini_out << "DRS_LINK_TYPE = " << link_type << "\n";
     ini_out << "DRS_LINK_NUM = " << link_num << "\n";
-    ini_out << "DRS_EXPECTED_A4818_SERIAL = " << a4818_serial << "\n";
     ini_out << "DRS_CONET_NODE = " << node << "\n";
     ini_out << "DRS_BOARD_OFFSET = " << board_offset << "\n";
     ini_out << "DRS_EXPECTED_SERIAL = " << serial << "\n";

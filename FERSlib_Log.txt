@@ -1,19 +1,32 @@
-FERSlib Log created on Fri Jun 26 19:10:55 2026 UTC
+FERSlib Log created on Mon Jul 13 19:20:53 2026 UTC
 [00h:00m:00s:000ms][INFO] Opening Device with path usb:62689
-[00h:00m:00s:044ms][INFO][BRD 00] Data receiver thread is started
-[00h:00m:00s:179ms][INFO][BRD 00] Connected board with index 0: Type=DT5202, Code=5202, PID=62689, Ch=64, FW_Rev=A1230708
-[00h:00m:00s:180ms][INFO][BRD 00] Init Readout. Tot Alloc. size = 0.28 MB
-[00h:00m:03s:517ms][WARNING][PARSER] WARNING: Open: unkown parameter
-[00h:00m:03s:517ms][WARNING][PARSER] WARNING: EnableListZeroSuppr: unkown parameter
-[00h:00m:03s:518ms][WARNING][PARSER] WARNING: EHistoNbin: unkown parameter
-[00h:00m:03s:518ms][WARNING][PARSER] WARNING: ToAHistoNbin: unkown parameter
-[00h:00m:03s:518ms][WARNING][PARSER] WARNING: ToARebin: unkown parameter
-[00h:00m:03s:518ms][WARNING][PARSER] WARNING: ToAHistoMin: unkown parameter
-[00h:00m:03s:518ms][WARNING][PARSER] WARNING: MCSHistoNbin: unkown parameter
-[00h:00m:11s:262ms][INFO][BRD 00] Flushing Data
-[00h:00m:11s:373ms][INFO] Starting Run #158 in Async mode
-[00h:00m:18s:339ms][INFO] Run #158 stopped
-[00h:09m:53s:566ms][INFO] Run #158 stopped
-[00h:09m:53s:566ms][INFO][BRD 00] Flushing Data
-[00h:09m:53s:670ms][INFO][BRD 00] Data receiver thread is quitting
-[00h:09m:53s:671ms][INFO][BRD 00] Device closed
+[00h:00m:00s:020ms][INFO][BRD 00] Data receiver thread is started
+[00h:00m:01s:185ms][INFO][BRD 00] Connected board with index 0: Type=DT5202, Code=5202, PID=62689, Ch=64, FW_Rev=A1230708
+[00h:00m:01s:186ms][INFO][BRD 00] Init Readout. Tot Alloc. size = 0.28 MB
+[18h:38m:53s:807ms][WARNING][PARSER] WARNING: Open: unkown parameter
+[18h:38m:53s:807ms][WARNING][PARSER] WARNING: EnableListZeroSuppr: unkown parameter
+[18h:38m:53s:807ms][WARNING][PARSER] WARNING: EHistoNbin: unkown parameter
+[18h:38m:53s:808ms][WARNING][PARSER] WARNING: ToAHistoNbin: unkown parameter
+[18h:38m:53s:808ms][WARNING][PARSER] WARNING: ToARebin: unkown parameter
+[18h:38m:53s:808ms][WARNING][PARSER] WARNING: ToAHistoMin: unkown parameter
+[18h:38m:53s:808ms][WARNING][PARSER] WARNING: MCSHistoNbin: unkown parameter
+[18h:39m:07s:505ms][WARNING][PARSER] WARNING: Open: unkown parameter
+[18h:39m:07s:505ms][WARNING][PARSER] WARNING: EnableListZeroSuppr: unkown parameter
+[18h:39m:07s:506ms][WARNING][PARSER] WARNING: EHistoNbin: unkown parameter
+[18h:39m:07s:506ms][WARNING][PARSER] WARNING: ToAHistoNbin: unkown parameter
+[18h:39m:07s:506ms][WARNING][PARSER] WARNING: ToARebin: unkown parameter
+[18h:39m:07s:506ms][WARNING][PARSER] WARNING: ToAHistoMin: unkown parameter
+[18h:39m:07s:506ms][WARNING][PARSER] WARNING: MCSHistoNbin: unkown parameter
+[18h:39m:17s:892ms][WARNING][PARSER] WARNING: Open: unkown parameter
+[18h:39m:17s:892ms][WARNING][PARSER] WARNING: EnableListZeroSuppr: unkown parameter
+[18h:39m:17s:892ms][WARNING][PARSER] WARNING: EHistoNbin: unkown parameter
+[18h:39m:17s:892ms][WARNING][PARSER] WARNING: ToAHistoNbin: unkown parameter
+[18h:39m:17s:892ms][WARNING][PARSER] WARNING: ToARebin: unkown parameter
+[18h:39m:17s:893ms][WARNING][PARSER] WARNING: ToAHistoMin: unkown parameter
+[18h:39m:17s:893ms][WARNING][PARSER] WARNING: MCSHistoNbin: unkown parameter
+[18h:39m:26s:855ms][INFO][BRD 00] Flushing Data
+[18h:39m:26s:965ms][INFO] Starting Run #159 in Async mode
+[18h:41m:20s:491ms][ERROR][BRD 00] Missing service events
+[18h:49m:41s:933ms][ERROR][BRD 00] Missing service events
+[19h:01m:45s:640ms][ERROR][BRD 00] Missing service events
+[19h:01m:46s:786ms][INFO] Run #159 stopped
